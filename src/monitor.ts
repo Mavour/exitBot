@@ -407,7 +407,6 @@ export async function startMonitor(): Promise<void> {
             positionCreatedAt.set(key, Date.now());
           }
 
-          updatePeakPnl(pos);
           const existing = getTrackedPositions().find(
             (t) =>
               t.position.positionPubkey.toBase58() ===
@@ -415,10 +414,20 @@ export async function startMonitor(): Promise<void> {
           );
           if (existing) {
             if (existing.state === "MONITORING") {
+              if (pos.pnl === null && existing.position.pnl !== null) {
+                log("WARN", "PNL missing this cycle; using last good PNL", {
+                  positionAddress: key,
+                  cachedPnlPercent: existing.position.pnl.pnlPercent,
+                  cachedPnlSol: existing.position.pnl.pnlSol,
+                });
+                pos.pnl = existing.position.pnl;
+              }
               existing.position = pos;
             }
+            updatePeakPnl(pos);
             continue;
           }
+          updatePeakPnl(pos);
           getTrackedPositions().push({
             position: pos,
             state: "MONITORING",
@@ -948,14 +957,12 @@ export async function startMonitor(): Promise<void> {
       }
     }
 
-    // Check if all done
     const remaining = getTrackedPositions().filter(
       (t) => t.state !== "EXITED"
     );
     if (remaining.length === 0 && getTrackedPositions().length > 0) {
-      log("EXIT", "All positions exited. Agent shutting down.");
-      await handleShutdown();
-      break;
+      log("INFO", "All positions exited; staying idle for new positions");
+      setTrackedPositions([]);
     }
 
     if (getTrackedPositions().length === 0) {
