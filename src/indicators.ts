@@ -185,7 +185,8 @@ export function checkExitConditions(
     return fallback;
   }
 
-  let macd: MACDData;
+  let macd: MACDData = { macdLine: 0, signalLine: 0, histogram: 0 };
+  let macdReady = false;
   try {
     macd = calculateMACD(
       closes,
@@ -193,14 +194,15 @@ export function checkExitConditions(
       CONFIG.macdSlowPeriod,
       CONFIG.macdSignalPeriod
     );
+    macdReady = true;
   } catch {
-    return fallback;
+    // MACD needs more history than RSI/BB. Keep RSI/BB usable.
   }
 
   const bbExitPrice = bb[CONFIG.bbExitBand];
   const shouldExit = rsiValue >= CONFIG.rsiThreshold && price > bbExitPrice;
   const shouldExitMacd =
-    rsiValue >= CONFIG.rsiThreshold && macd.histogram > 0;
+    macdReady && rsiValue >= CONFIG.rsiThreshold && macd.histogram > 0;
 
   return {
     shouldExit,

@@ -8,7 +8,7 @@ import {
 import {
   getCandles,
 } from "./price-feed";
-import { checkExitConditions, BollingerBand } from "./indicators";
+import { checkExitConditions, BollingerBand, IndicatorSnapshot } from "./indicators";
 import { executeFullExit, ExitResult } from "./exit-executor";
 import { log, logError } from "./logger";
 import { withRpcFallback } from "./rpc-manager";
@@ -17,6 +17,7 @@ import {
   getTrackedPositions,
   TrackedPosition,
   PositionState,
+  ExitTriggerType,
 } from "./tracked-state";
 import {
   notifyAgentStart,
@@ -502,22 +503,6 @@ export async function startMonitor(): Promise<void> {
 
           handleRangeNotifications(pos, posKey);
 
-          const { candles, source } = await getCandles(
-            pos.tokenMint,
-            REQUIRED_CANDLES,
-            pos.poolAddress.toBase58()
-          );
-
-          const currentPrice = candles[candles.length - 1].close;
-
-          const snapshot = checkExitConditions(candles, source);
-
-          lastIndicatorData.set(posKey, {
-            price: currentPrice,
-            rsi: snapshot.rsi,
-            bb: snapshot.bb,
-          });
-
           const peakPnl = positionPeakPnl.get(posKey);
           const trailingArmed =
             peakPnl !== undefined &&
@@ -568,23 +553,61 @@ export async function startMonitor(): Promise<void> {
             pos.pnl !== null &&
             pos.pnl.pnlPercent <= CONFIG.hardStopLossPnlPercent &&
             !inDepositGrace;
-          const indicatorExitPnlOk =
-            pos.pnl !== null &&
-            pos.pnl.pnlPercent > CONFIG.indicatorExitMinPnlPercent;
-          const shouldIndicatorExit = snapshot.shouldExit && indicatorExitPnlOk;
-          const shouldMacdExit =
-            CONFIG.macdEnabled &&
-            snapshot.shouldExitMacd &&
-            indicatorExitPnlOk;
-          const exitTrigger = shouldHardStopLossExit
+
+          // HSL + trailing are PNL-only. Decide them before any candle fetch
+          // so a new coin / 15m kline gap cannot block a stop.
+          const pnlExitTrigger: ExitTriggerType | null = shouldHardStopLossExit
             ? "HARD_STOP_LOSS"
             : shouldTrailingExit
               ? "TRAILING_PROFIT"
-              : shouldIndicatorExit
-                ? "RSI_BB"
-                : shouldMacdExit
-                  ? "RSI_MACD"
-                  : null;
+              : null;
+
+          const lastInd = lastIndicatorData.get(posKey);
+          let snapshot: IndicatorSnapshot = {
+            shouldExit: false,
+            shouldExitMacd: false,
+            rsi: lastInd?.rsi ?? 0,
+            bb: lastInd?.bb ?? { upper: 0, middle: 0, lower: 0 },
+            macd: { macdLine: 0, signalLine: 0, histogram: 0 },
+            price: lastInd?.price ?? 0,
+            timestamp: Date.now(),
+          };
+          let candlesCount = 0;
+
+          if (!pnlExitTrigger) {
+            try {
+              const { candles, source } = await getCandles(
+                pos.tokenMint,
+                REQUIRED_CANDLES,
+                pos.poolAddress.toBase58()
+              );
+              candlesCount = candles.length;
+              const currentPrice = candles[candles.length - 1].close;
+              snapshot = checkExitConditions(candles, source);
+              lastIndicatorData.set(posKey, {
+                price: currentPrice,
+                rsi: snapshot.rsi,
+                bb: snapshot.bb,
+              });
+            } catch (candleErr) {
+              log("WARN", `Failed to fetch candles for position ${posKey.slice(0, 8)}...`, {
+                error: candleErr instanceof Error ? candleErr.message : String(candleErr),
+              });
+            }
+          }
+
+          const indicatorExitPnlOk =
+            pos.pnl !== null &&
+            pos.pnl.pnlPercent > CONFIG.indicatorExitMinPnlPercent;
+          const shouldIndicatorExit =
+            !pnlExitTrigger && snapshot.shouldExit && indicatorExitPnlOk;
+          const shouldMacdExit =
+            !pnlExitTrigger &&
+            CONFIG.macdEnabled &&
+            snapshot.shouldExitMacd &&
+            indicatorExitPnlOk;
+          const exitTrigger = pnlExitTrigger
+            ?? (shouldIndicatorExit ? "RSI_BB" : shouldMacdExit ? "RSI_MACD" : null);
           const exitBypassesCooldown = exitTrigger === "HARD_STOP_LOSS";
 
           log("INFO", `Position ${posKey.slice(0, 8)}...`, {
@@ -625,10 +648,9 @@ export async function startMonitor(): Promise<void> {
             ageSource,
           });
 
-          // If RSI is 0, indicators couldn't be computed (not enough data)
-          if (snapshot.rsi === 0 && snapshot.bb.upper === 0) {
+          if (!pnlExitTrigger && snapshot.rsi === 0 && snapshot.bb.upper === 0) {
             log("WARN", `Insufficient data for position ${posKey.slice(0, 8)}...`, {
-              candlesCount: candles.length,
+              candlesCount,
               price: snapshot.price.toFixed(8),
             });
             continue;

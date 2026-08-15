@@ -79,6 +79,42 @@ test("MACD histogram is red on a downtrend", async () => {
   assert.ok(macd.macdLine < macd.signalLine);
 });
 
+function makeCandles(closes: number[]) {
+  return closes.map((close, i) => ({
+    timestamp: 1_700_000_000_000 + i * 60_000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 1,
+  }));
+}
+
+test("checkExitConditions keeps RSI/BB when MACD history is short", async () => {
+  const { checkExitConditions } = await import("../src/indicators");
+  // 31 candles: enough for RSI(2) + BB(20), not enough for MACD(12,26,9)
+  const closes: number[] = [];
+  for (let i = 0; i < 31; i++) {
+    closes.push(0.00004 + (i % 2 === 0 ? 0.000001 : -0.0000004));
+  }
+  const snapshot = checkExitConditions(makeCandles(closes), "GMGN");
+
+  assert.ok(snapshot.rsi > 0, `expected usable RSI, got ${snapshot.rsi}`);
+  assert.ok(snapshot.bb.upper > 0, `expected usable BB, got ${snapshot.bb.upper}`);
+  assert.equal(snapshot.shouldExitMacd, false);
+  assert.equal(snapshot.macd.histogram, 0);
+  assert.ok(snapshot.price > 0);
+});
+
+test("checkExitConditions returns fallback only when RSI cannot be computed", async () => {
+  const { checkExitConditions } = await import("../src/indicators");
+  const snapshot = checkExitConditions(makeCandles([0.00003, 0.00002]), "GMGN");
+  assert.equal(snapshot.rsi, 0);
+  assert.equal(snapshot.bb.upper, 0);
+  assert.equal(snapshot.shouldExit, false);
+  assert.equal(snapshot.shouldExitMacd, false);
+});
+
 test("MACD requires enough data points", async () => {
   const { calculateMACD } = await import("../src/indicators");
   const closes = [100, 101, 102, 103, 104, 105];
