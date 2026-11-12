@@ -21,6 +21,7 @@ export interface ExitRecord {
   totalFeeEarnedSol: number;
   depositValueSol: number;
   dryRun: boolean;
+  txSig?: string;
   swapSuccess: boolean | null;
   swapReason: string | null;
   estimated?: boolean;

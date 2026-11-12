@@ -39,6 +39,8 @@ import {
   ManualCloseSnapshot,
 } from "./manual-close-cache";
 
+import { markMonitorCycle, markMonitorStopping, markPositionRefresh } from "./api-health";
+
 const REQUIRED_CANDLES = 60;
 const IDLE_REFETCH_INTERVAL_CYCLES = 3; // ~30s with pollIntervalMs default 10000ms
 
@@ -120,6 +122,7 @@ async function recordClosedSnapshots(activePositions: ActivePosition[]): Promise
 async function handleShutdown(): Promise<void> {
   if (isShuttingDown) return;
   isShuttingDown = true;
+  markMonitorStopping();
   log("INFO", "Agent stopped by user");
   await new Promise(r => setTimeout(r, 2000));
   process.exit(0);
@@ -300,6 +303,7 @@ export async function startMonitor(): Promise<void> {
       fetchAllActivePositions(wallet.publicKey, conn)
     );
   } catch (err) {
+    markPositionRefresh(false);
     logError("Failed to fetch positions on startup", err);
   }
   saveActivePositionSnapshots(initialPositions);
@@ -472,6 +476,7 @@ export async function startMonitor(): Promise<void> {
         }
         setTrackedPositions(nextTrackedPositions);
       } catch (err) {
+        markPositionRefresh(false);
         logError("Failed to re-fetch positions, using cached data", err);
       }
     }
@@ -854,7 +859,7 @@ export async function startMonitor(): Promise<void> {
 
             // ALWAYS save exit record when liquidity was removed on-chain.
             // Record even if swap failed/incomplete — the exit itself succeeded.
-            if (pos.pnl) {
+            {
               try {
                 saveExitRecord({
                   timestamp: new Date().toISOString(),
@@ -866,14 +871,16 @@ export async function startMonitor(): Promise<void> {
                   tokenYSymbol: pos.tokenYSymbol,
                   receivedX: result.receivedX,
                   receivedY: result.receivedY,
-                  pnlPercent: pos.pnl.pnlPercent,
-                  pnlSol: pos.pnl.pnlSol,
+                  pnlPercent: pos.pnl?.pnlPercent ?? 0,
+                  pnlSol: pos.pnl?.pnlSol ?? 0,
                   peakPnlSol: peakPnl?.pnlSol,
                   peakPnlPercent: peakPnl?.pnlPercent,
                   peakPnlAt: peakPnl?.timestamp,
-                  totalFeeEarnedSol: pos.pnl.totalFeeEarnedSol,
-                  depositValueSol: pos.pnl.depositValueSol,
+                  totalFeeEarnedSol: pos.pnl?.totalFeeEarnedSol ?? 0,
+                  depositValueSol: pos.pnl?.depositValueSol ?? 0,
                   dryRun: result.dryRun,
+                  estimated: pos.pnl === null,
+                  txSig: result.txSignatures[result.txSignatures.length - 1] || "",
                   swapSuccess: result.swapResult?.success ?? null,
                   swapReason: result.swapError ?? null,
                   closeAttribution: result.closeAttribution,
@@ -987,6 +994,7 @@ export async function startMonitor(): Promise<void> {
         };
       });
 
+    markMonitorCycle();
     await sleep(CONFIG.pollIntervalMs);
   }
 }

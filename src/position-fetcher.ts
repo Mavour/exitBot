@@ -38,6 +38,8 @@ export interface ActivePosition {
   openedAtMs?: number;
 }
 
+import { markPositionRefresh } from "./api-health";
+
 const SOL_MINT = "So11111111111111111111111111111111111111112";
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
@@ -293,11 +295,13 @@ export async function fetchAllActivePositions(
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
+    markPositionRefresh(false);
     logError("Failed to fetch positions from Meteora Data API", err);
     return [];
   }
 
   if (!response.ok) {
+    markPositionRefresh(false);
     log("ERROR", `Meteora Data API returned ${response.status}`);
     return [];
   }
@@ -306,11 +310,17 @@ export async function fetchAllActivePositions(
   try {
     data = await response.json();
   } catch (err) {
+    markPositionRefresh(false);
     logError("Failed to parse Meteora Data API response", err);
     return [];
   }
 
-  if (!data.pools || data.pools.length === 0) {
+  if (!Array.isArray(data?.pools)) {
+    markPositionRefresh(false);
+    return [];
+  }
+  if (data.pools.length === 0) {
+    markPositionRefresh(true);
     log("INFO", "No open positions found in wallet");
     return [];
   }
@@ -318,6 +328,7 @@ export async function fetchAllActivePositions(
   log("INFO", `Found ${data.totalPositions} positions across ${data.pools.length} pools`);
 
   const positions: ActivePosition[] = [];
+  let partial = false;
 
   for (const pool of data.pools) {
     if (!pool.listPositions || pool.listPositions.length === 0) continue;
@@ -346,6 +357,7 @@ export async function fetchAllActivePositions(
         return { dlmmPool, positionsByUser, activeBin };
       });
     } catch (err) {
+      partial = true;
       logError(`Failed to fetch positions for pool ${pool.poolAddress}`, err);
       continue;
     }
@@ -369,6 +381,7 @@ export async function fetchAllActivePositions(
       );
 
       if (!posData) {
+        partial = true;
         log("WARN", `Position ${posAddrStr} not found on-chain, skipping`);
         continue;
       }
@@ -465,5 +478,6 @@ export async function fetchAllActivePositions(
   }
 
   log("INFO", `Loaded ${positions.length} active positions`);
+  markPositionRefresh(true, partial);
   return positions;
 }
