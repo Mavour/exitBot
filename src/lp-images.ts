@@ -1,6 +1,7 @@
 import { CONFIG } from "./config";
 import type { ExitRecord } from "./exit-record";
 import { receiptPng } from "./lp-render";
+import { pct, sol, witaTime } from "./lp-report";
 
 export async function sendLpImage(image: Buffer, filename: string, caption: string, keyboard?: object, messageId?: number): Promise<void> {
   const token = CONFIG.telegramBotToken;
@@ -26,7 +27,16 @@ export async function sendLpImage(image: Buffer, filename: string, caption: stri
 export function sendProfitReceipt(record: ExitRecord): Promise<void> {
   const signature = record.txSig;
   const buttons = signature ? [[{ text: "Lihat transaksi ↗", url: "https://solscan.io/tx/" + signature }]] : [];
-  return sendLpImage(receiptPng(record), "exitbot-receipt.png", record.swapReason?.slice(0, 240) || "Exit terkonfirmasi", {
+  const at = Date.parse(record.timestamp);
+  const fee = record.totalFeeEarnedSol == null && record.estimatedFeeSol != null
+    ? "≈ " + sol(record.estimatedFeeSol) : sol(record.totalFeeEarnedSol);
+  const caption = [
+    Number.isFinite(at) ? witaTime(at) : "Waktu N/A",
+    "Fee LP " + fee + " · Biaya jaringan " + sol(record.networkFeeSol, 6),
+    "Rent kembali " + sol(record.rentNetSol, 6) + " · Slippage " + pct(record.slippageBps == null ? null : record.slippageBps / 100),
+    ...(record.swapReason ? [record.swapReason.slice(0, 240)] : []),
+  ].join("\n");
+  return sendLpImage(receiptPng(record), "exitbot-close.png", caption, {
     inline_keyboard: buttons,
   });
 }

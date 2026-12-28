@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { Resvg } from "@resvg/resvg-js";
 import { Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import type { Connection, ParsedTransactionWithMeta } from "@solana/web3.js";
 import { checkedBalance, formatUnits, nativeProceeds, tokenProceeds } from "../src/exit-proceeds";
@@ -282,4 +283,34 @@ test("mobile PNGs render valid sharp frames, including partial inputs", () => {
     assert.ok(image.readUInt32BE(20) >= 640);
     assert.ok(image.length > 4000 && image.length < 1_000_000);
   }
+});
+
+test("samurai cards show DEMO only for simulations and render result-state colors from data", () => {
+  const profit = record({ closeAttribution: "BOT_CONFIRMED", pnlSol: 0.082, pnlPercent: 8.2 });
+  const sample = (png: Buffer, points: [number, number][]) => {
+    const h = png.readUInt32BE(20);
+    const image = new Resvg(
+      `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="${h}"><image width="900" height="${h}" xlink:href="data:image/png;base64,${png.toString("base64")}"/></svg>`,
+      { font: { loadSystemFonts: false } },
+    ).render();
+    const pixels = image.pixels;
+    return points.map(([x, y]) => [...pixels.subarray((y * 900 + x) * 4, (y * 900 + x) * 4 + 3)]);
+  };
+
+  const [demo] = sample(receiptPng({ ...profit, dryRun: true }), [[748, 51]]);
+  const [real] = sample(receiptPng(profit), [[748, 51]]);
+  assert.deepEqual(demo, [230, 76, 53]);
+  assert.ok(real.every(channel => channel < 55), "confirmed close has no DEMO badge");
+
+  const month = "2026-12";
+  const calendar = monthlyCalendar(month, [
+    { ...profit, timestamp: month + "-01T01:00:00Z" },
+    { ...profit, positionAddress: "loss", txSig: "sig-loss", timestamp: month + "-02T01:00:00Z", pnlSol: -0.1 },
+    { ...profit, positionAddress: "unknown", txSig: "sig-unknown", timestamp: month + "-03T01:00:00Z", accounting: "unknown" },
+  ]);
+  const [calendarBadge, profitCell, lossCell, noDataCell] = sample(calendarPng(month, calendar), [[748, 51], [210, 506], [325, 506], [440, 506]]);
+  assert.ok(calendarBadge.every(channel => channel < 55));
+  assert.deepEqual(profitCell, [25, 55, 37]);
+  assert.deepEqual(lossCell, [73, 36, 32]);
+  assert.deepEqual(noDataCell, [36, 35, 35]);
 });

@@ -7,6 +7,7 @@ import { log } from "./logger";
 export interface ManualCloseSnapshot {
   timestamp: string;
   lastValidAt?: string;
+  openedAtMs?: number;
   provenance?: string;
   positionAddress: string;
   poolAddress: string;
@@ -35,6 +36,7 @@ export function createManualCloseSnapshot(position: ActivePosition, existing?: M
     timestamp: validAt ?? new Date().toISOString(),
     lastValidAt: validAt,
     provenance: validAt ? pnl?.source : undefined,
+    openedAtMs: position.openedAtMs ?? existing?.openedAtMs,
     positionAddress: position.positionPubkey.toBase58(),
     poolAddress: position.poolAddress.toBase58(),
     tokenXSymbol: position.tokenXSymbol,
@@ -91,6 +93,7 @@ export function snapshotToManualExitRecord(snapshot: ManualCloseSnapshot): ExitR
     estimatedFeeSol: snapshot.totalFeeEarnedSol,
     totalFeeEarnedSol: null,
     depositValueSol: snapshot.depositValueSol,
+    openedAtMs: snapshot.openedAtMs,
     dryRun: false,
     swapSuccess: null,
     swapReason: "Manual close detected on-chain",

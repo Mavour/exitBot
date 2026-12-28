@@ -74,6 +74,7 @@ const oorLeftLastNotified = new Map<string, number>();
 const wasOOR = new Set<string>();
 const lastIndicatorData = new Map<string, { price: number; rsi: number; bb: BollingerBand }>();
 const positionCreatedAt = new Map<string, number>();
+const positionPnlSeries = new Map<string, { observedAtMs: number; values: number[] }>();
 const positionPeakPnl = new Map<string, { pnlSol: number; pnlPercent: number; timestamp: string }>();
 const lastDepositValueSol = new Map<string, number>();
 const lastWithdrawalValueSol = new Map<string, number>();
@@ -188,6 +189,11 @@ function updatePeakPnl(position: ActivePosition): void {
   if (!position.pnl || !freshPnl(position.pnl, Date.now(), pnlMaxAge())) return;
 
   const key = position.positionPubkey.toBase58();
+  const observedAtMs = position.pnl.observedAtMs!;
+  const series = positionPnlSeries.get(key);
+  if (!series || observedAtMs > series.observedAtMs) {
+    positionPnlSeries.set(key, { observedAtMs, values: [...(series?.values ?? []).slice(-59), position.pnl.pnlSol] });
+  }
   const current = positionPeakPnl.get(key);
   if (!current || position.pnl.pnlPercent > current.pnlPercent) {
     const peak = {
@@ -874,6 +880,8 @@ export async function startMonitor(): Promise<void> {
             swapSuccess: null, swapReason: null, accounting: "unknown",
             candleDataSource: exitSignal?.candleDataSource,
             chart: pos.bins?.map(bin => Number(bin.liquidity)),
+            pnlSeries: positionPnlSeries.get(posKey)?.values,
+            openedAtMs: pos.openedAtMs,
           };
           if (CONFIG.dryRun) {
             saveExitRecord(record);
@@ -903,6 +911,10 @@ export async function startMonitor(): Promise<void> {
     const remaining = getTrackedPositions().filter(
       (t) => t.state !== "EXITED"
     );
+    const activeKeys = new Set(remaining.map(t => t.position.positionPubkey.toBase58()));
+    for (const key of positionPnlSeries.keys()) {
+      if (!activeKeys.has(key)) positionPnlSeries.delete(key);
+    }
     if (remaining.length === 0 && getTrackedPositions().length > 0) {
       log("INFO", "All positions exited; staying idle for new positions");
       setTrackedPositions([]);

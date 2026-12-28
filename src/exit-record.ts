@@ -26,6 +26,8 @@ export interface ExitRecord {
   accounting?: "reconciled" | "estimate" | "unknown";
   receiptSent?: boolean;
   chart?: number[];
+  pnlSeries?: number[];
+  openedAtMs?: number;
   dryRun: boolean;
   txSig?: string;
   swapSuccess: boolean | null;
