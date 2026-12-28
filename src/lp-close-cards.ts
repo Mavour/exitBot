@@ -39,7 +39,7 @@ function amount(value: number | null | undefined, decimals: number, signed = fal
   const body = abs >= 10000 || abs > 0 && abs < 0.000001 ? abs.toExponential(1) : abs.toFixed(digits);
   return (value < 0 ? "-" : signed && value > 0 ? "+" : "") + body;
 }
-function frame(height: number, title: string, demo: boolean, content: string): Buffer {
+function frame(height: number, title: string, content: string): Buffer {
   const markup = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${height}">
     <defs>
       <linearGradient id="card" x2=".85" y2="1"><stop stop-color="#191816"/><stop offset="1" stop-color="#101010"/></linearGradient>
@@ -50,7 +50,6 @@ function frame(height: number, title: string, demo: boolean, content: string): B
     ${text(49, 96, "EXITBOT", 62)}
     ${text(385, 96, "/", 58, "#EF4E35")}
     ${text(435, 89, title, 31, cream, "start", true)}
-    ${demo ? box(740, 43, 108, 49, "#E64C35", 5) + text(794, 78, "DEMO", 27, "#140C08", "middle", true) : ""}
   </svg>`;
   return new Resvg(markup, { font: { defaultFontFamily: "DejaVu Sans" } }).render().asPng();
 }
@@ -95,10 +94,10 @@ function chart(record: ExitRecord, pnl: number | null) {
 }
 
 export function closeCardPng(record: ExitRecord): Buffer {
-  const isDemo = record.dryRun;
-  const confirmed = !isDemo && (record.closeAttribution === "BOT_CONFIRMED" ||
+  const simulation = record.dryRun;
+  const confirmed = !simulation && (record.closeAttribution === "BOT_CONFIRMED" ||
     record.closeAttribution === "MANUAL_EXTERNAL" && !!record.txSig);
-  const closedOnChain = !isDemo && (confirmed || record.closeAttribution === "MANUAL_EXTERNAL" ||
+  const closedOnChain = !simulation && (confirmed || record.closeAttribution === "MANUAL_EXTERNAL" ||
     record.closeAttribution === "BOT_UNCONFIRMED_BUT_CLOSED");
   const pnl = reportPnl(record);
   const shown = (value: number | null | undefined, units: string, decimals: number, signed = false) =>
@@ -115,9 +114,9 @@ export function closeCardPng(record: ExitRecord): Buffer {
     ["DURATION", duration(record), cream],
     ["EXIT REASON", record.triggerType || record.exitSource === "MANUAL" ? reason : "N/A", cream],
   ];
-  const status = isDemo ? "SIMULATION" : confirmed ? "CONFIRMED" : closedOnChain ? "CLOSED ON-CHAIN" : "STATUS UNKNOWN";
+  const status = simulation ? "SIMULATION" : confirmed ? "CONFIRMED" : closedOnChain ? "CLOSED ON-CHAIN" : "STATUS UNKNOWN";
   const roi = pnl === null ? null : record.pnlPercent;
-  return frame(1120, isDemo ? "CLOSE PREVIEW" : closedOnChain ? "POSITION CLOSED" : "CLOSE STATUS", isDemo,
+  return frame(1120, simulation ? "CLOSE PREVIEW" : closedOnChain ? "POSITION CLOSED" : "CLOSE STATUS",
     hero(357) + box(50, 152, 8, 43, "#EA4C39") +
     fitted(75, 188, (record.tokenXSymbol + "/" + record.tokenYSymbol).toUpperCase().slice(0, 40), 44, 445) +
     fitted(49, 328, approximation + shown(roi, "%", 2, true), 106, 474, tint(pnl)) +
@@ -139,7 +138,7 @@ function calendarTotal(value: number | null, approximate: boolean) {
   return `<text x="49" y="350" font-size="${size}" font-family="${font}" font-weight="bold" fill="${tint(value)}">${escapeHtml(label)}<tspan font-size="${Math.floor(size * .56)}"> SOL</tspan></text>`;
 }
 
-export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCalendar>, demo = false): Buffer {
+export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCalendar>): Buffer {
   const x0 = 48;
   const y0 = 455;
   const column = 115;
@@ -153,7 +152,7 @@ export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCa
   const closes = calendar.known + calendar.unknown;
   const stat = (label: string, value: number | null, y: number) => text(638, y, label, 24) +
     fitted(638, y + 40, amount(value, 2, true) + (value === null ? "" : " SOL"), 35, 211, tint(value));
-  return frame(footer + 234, "MONTHLY P&L", demo,
+  return frame(footer + 234, "MONTHLY P&L",
     hero(340) + fitted(49, 198, monthName, 45, 475) +
     text(52, 251, "NET P&L", 28) +
     calendarTotal(sum, approximate) +

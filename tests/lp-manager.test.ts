@@ -285,7 +285,7 @@ test("mobile PNGs render valid sharp frames, including partial inputs", () => {
   }
 });
 
-test("samurai cards show DEMO only for simulations and render result-state colors from data", () => {
+test("samurai cards render without a DEMO badge and use result-state colors", () => {
   const profit = record({ closeAttribution: "BOT_CONFIRMED", pnlSol: 0.082, pnlPercent: 8.2 });
   const sample = (png: Buffer, points: [number, number][]) => {
     const h = png.readUInt32BE(20);
@@ -297,9 +297,9 @@ test("samurai cards show DEMO only for simulations and render result-state color
     return points.map(([x, y]) => [...pixels.subarray((y * 900 + x) * 4, (y * 900 + x) * 4 + 3)]);
   };
 
-  const [demo] = sample(receiptPng({ ...profit, dryRun: true }), [[748, 51]]);
+  const [simulation] = sample(receiptPng({ ...profit, dryRun: true }), [[748, 51]]);
   const [real] = sample(receiptPng(profit), [[748, 51]]);
-  assert.deepEqual(demo, [230, 76, 53]);
+  assert.ok(simulation.every(channel => channel < 55), "simulation has no DEMO badge");
   assert.ok(real.every(channel => channel < 55), "confirmed close has no DEMO badge");
 
   const month = "2026-12";
