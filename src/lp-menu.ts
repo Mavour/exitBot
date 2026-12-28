@@ -20,7 +20,7 @@ const WITA_MONTH = () => witaDay().slice(0, 7);
 
 export const managerMenu = () => keyboard(
   [button("Dashboard", "lp_dash"), button("Posisi", "lp_positions")],
-  [button("Live Bins", "lp_bins"), button("Kalender", "lp_cal:" + WITA_MONTH())],
+  [button("Live Bins", "lp_bins"), button("Kalender", "lp_cal")],
   [button("Riwayat", "lp_history"), button("Settings", "lp_settings")],
   [button("Alerts", "lp_alerts")],
 );
@@ -99,7 +99,8 @@ function dashboard(positions: ActivePosition[]) {
 }
 
 export async function handleLpMenu(chat: number, data: string, send: Send, messageId?: number): Promise<void> {
-  const [view, arg, setting] = data.split(":");
+  const [view, argument, setting] = data.split(":");
+  const arg = view === "lp_cal" && !argument ? WITA_MONTH() : argument;
   const positions = getTrackedPositionsSnapshot();
   if (view === "lp_menu") return send("<b>ExitBot · LP Manager</b>", managerMenu());
   if (view === "lp_dash" || view === "lp_drf") {
@@ -173,7 +174,7 @@ export async function handleLpMenu(chat: number, data: string, send: Send, messa
     return send([
       `<b>${pair(pos)}</b>`, `<code>${key}</code>`,
       `Durasi  ${duration(pos.openedAtMs)}`, `Modal  ${sol(pnl?.depositValueSol)}`,
-      `Nilai LP  ${sol(pnl?.currentValueSol)}`, `Fee  ${sol(pnl?.totalFeeEarnedSol)}`, `P/L  ${sol(pnl?.pnlSol)}`,
+      `Nilai LP  ${sol(pnl?.currentValueSol)}`, `Fee  ${sol(pnl?.totalFeeEarnedSol)}`, `P/L  ${sol(pnl?.pnlSol)} · ${pct(pnl?.pnlPercent)}`,
       ...(freshPnl(pos.pnl, Date.now(), ageLimit()) ? [] : ["P/L belum diperbarui"]),
     ].join("\n"), keyboard([button("Live Bins", "lp_bin:" + key), button("Reposition", "lp_rep:" + key)], marketLinks(pos), [home]));
   }

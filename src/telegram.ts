@@ -6,6 +6,7 @@ import { SwapResult } from "./jupiter-swap";
 import { escapeHtml, shortenAddress } from "./telegram-format";
 import { renderRangeBar } from "./range-bar";
 import {
+  handleCalendarCommand,
   handleMenuCommand,
   handleStatusCommand,
   handlePositionsCommand,
@@ -71,6 +72,8 @@ export async function setupBotCommands(): Promise<void> {
         body: JSON.stringify({
           commands: [
             { command: "menu", description: "ExitBot LP Manager" },
+            { command: "kalender", description: "Kalender P&L bulanan (WITA)" },
+            { command: "pnl", description: "Lihat P&L per posisi aktif" },
             { command: "positions", description: "📍 Active Positions" },
             { command: "recap", description: "📋 Exit History Recap" },
             { command: "status", description: "📊 Bot Status" },
@@ -549,7 +552,7 @@ async function getUpdates(offset: number): Promise<any[]> {
   return json.result ?? [];
 }
 
-async function handleUpdate(update: any): Promise<void> {
+export async function handleUpdate(update: any): Promise<void> {
   const chat = update.message?.chat ?? update.callback_query?.message?.chat;
   const sender = update.message?.from ?? update.callback_query?.from;
   const chatId = chat?.id;
@@ -578,7 +581,9 @@ async function handleUpdate(update: any): Promise<void> {
     await handleMenuCommand(chatId);
   } else if (text === "/status") {
     await handleStatusCommand(chatId);
-  } else if (text === "/positions") {
+  } else if (text === "/kalender") {
+    await handleCalendarCommand(chatId);
+  } else if (text === "/positions" || text === "/pnl") {
     await handlePositionsCommand(chatId);
   } else if (text === "/recap") {
     await handleRecapCommand(chatId);

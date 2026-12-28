@@ -648,6 +648,11 @@ export async function handleCancelCommand(chatId: number): Promise<void> {
   }
 }
 
+export async function handleCalendarCommand(chatId: number): Promise<void> {
+  if (!isAuthorized(chatId)) return;
+  await handleLpMenu(chatId, "lp_cal", (text, markup) => sendTelegramMessage(text, String(chatId), markup));
+}
+
 export async function handlePositionsCommand(chatId: number): Promise<void> {
   if (!isAuthorized(chatId)) return;
   await handleLpMenu(chatId, "lp_positions", (text, markup) => sendTelegramMessage(text, String(chatId), markup));
