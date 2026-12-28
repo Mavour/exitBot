@@ -40,7 +40,7 @@ setInterval(() => {
     activeIndex = 0;
     connections.forEach(c => c.failCount = 0);
   }
-}, 10 * 60 * 1000);
+}, 10 * 60 * 1000).unref();
 
 export async function withRpcFallback<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
   for (let attempt = 0; attempt < connections.length; attempt++) {

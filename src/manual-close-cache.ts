@@ -1,116 +1,77 @@
-import * as fs from "fs";
-import * as path from "path";
 import { ExitRecord } from "./exit-history";
-import { ActivePosition, PNLData } from "./position-fetcher";
+import type { ActivePosition } from "./position-fetcher";
+import { validPnl } from "./pnl-freshness";
+import { readState, stateFile, writeState } from "./state-file";
 import { log } from "./logger";
 
 export interface ManualCloseSnapshot {
   timestamp: string;
+  lastValidAt?: string;
+  provenance?: string;
   positionAddress: string;
   poolAddress: string;
   tokenXSymbol: string;
   tokenYSymbol: string;
-  pnlPercent: number;
-  pnlSol: number;
+  pnlPercent: number | null;
+  pnlSol: number | null;
   peakPnlSol?: number;
   peakPnlPercent?: number;
   peakPnlAt?: string;
-  totalFeeEarnedSol: number;
-  depositValueSol: number;
+  totalFeeEarnedSol: number | null;
+  depositValueSol: number | null;
 }
 
-const SNAPSHOT_FILE = path.resolve(
-  __dirname,
-  "..",
-  "logs",
-  "active-position-snapshots.json"
-);
+const file = stateFile("active-position-snapshots");
+const readSnapshots = (source: string) => readState<ManualCloseSnapshot[]>(source, [], data =>
+  Array.isArray(data) && data.every(s => s && typeof s.positionAddress === "string"));
 
-function ensureDir(): void {
-  const dir = path.dirname(SNAPSHOT_FILE);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-}
-
-function fallbackPnl(): PNLData {
+export function createManualCloseSnapshot(position: ActivePosition, existing?: ManualCloseSnapshot): ManualCloseSnapshot {
+  const pnl = validPnl(position.pnl) ? position.pnl : null;
+  const observedAt = pnl?.observedAtMs;
+  const validAt = observedAt && observedAt <= Date.now() ? new Date(observedAt).toISOString() : undefined;
+  if (existing && (!validAt || Date.parse(validAt) <= Date.parse(existing.lastValidAt ?? existing.timestamp))) return existing;
+  const newPeak = pnl && (existing?.peakPnlPercent === undefined || pnl.pnlPercent > existing.peakPnlPercent);
   return {
-    depositValueSol: 0,
-    currentValueSol: 0,
-    totalFeeEarnedSol: 0,
-    withdrawalValueSol: 0,
-    pnlSol: 0,
-    pnlPercent: 0,
-  };
-}
-
-export function createManualCloseSnapshot(
-  position: ActivePosition
-): ManualCloseSnapshot {
-  const pnl = position.pnl ?? fallbackPnl();
-  return {
-    timestamp: new Date().toISOString(),
+    timestamp: validAt ?? new Date().toISOString(),
+    lastValidAt: validAt,
+    provenance: validAt ? pnl?.source : undefined,
     positionAddress: position.positionPubkey.toBase58(),
     poolAddress: position.poolAddress.toBase58(),
     tokenXSymbol: position.tokenXSymbol,
     tokenYSymbol: position.tokenYSymbol,
-    pnlPercent: pnl.pnlPercent,
-    pnlSol: pnl.pnlSol,
-    peakPnlSol: pnl.pnlSol,
-    peakPnlPercent: pnl.pnlPercent,
-    peakPnlAt: new Date().toISOString(),
-    totalFeeEarnedSol: pnl.totalFeeEarnedSol,
-    depositValueSol: pnl.depositValueSol,
+    pnlPercent: validAt ? pnl?.pnlPercent ?? null : null,
+    pnlSol: validAt ? pnl?.pnlSol ?? null : null,
+    peakPnlSol: newPeak && validAt ? pnl.pnlSol : existing?.peakPnlSol,
+    peakPnlPercent: newPeak && validAt ? pnl.pnlPercent : existing?.peakPnlPercent,
+    peakPnlAt: newPeak && validAt ? validAt : existing?.peakPnlAt,
+    totalFeeEarnedSol: validAt ? pnl?.totalFeeEarnedSol ?? null : null,
+    depositValueSol: validAt ? pnl?.depositValueSol ?? null : null,
   };
 }
 
 export function getManualCloseSnapshots(): ManualCloseSnapshot[] {
-  try {
-    const raw = fs.readFileSync(SNAPSHOT_FILE, "utf-8");
-    const data = JSON.parse(raw);
-    return Array.isArray(data) ? data : [];
-  } catch {
+  try { return readSnapshots(file); }
+  catch (err) {
+    log("ERROR", "Active position snapshots unavailable", { error: String(err) });
     return [];
   }
 }
 
-export function saveActivePositionSnapshots(positions: ActivePosition[]): void {
+export function saveActivePositionSnapshots(positions: ActivePosition[], target = file): void {
+  if (!positions.length) return;
   try {
-    ensureDir();
-    const byPosition = new Map<string, ManualCloseSnapshot>();
-    for (const snapshot of getManualCloseSnapshots()) {
-      byPosition.set(snapshot.positionAddress, snapshot);
-    }
+    const byPosition = new Map(readSnapshots(target).map(snapshot => [snapshot.positionAddress, snapshot]));
     for (const position of positions) {
-      const snapshot = createManualCloseSnapshot(position);
-      const existing = byPosition.get(snapshot.positionAddress);
-      if (
-        existing?.peakPnlSol !== undefined &&
-        existing.peakPnlSol > (snapshot.peakPnlSol ?? Number.NEGATIVE_INFINITY)
-      ) {
-        snapshot.peakPnlSol = existing.peakPnlSol;
-        snapshot.peakPnlPercent = existing.peakPnlPercent;
-        snapshot.peakPnlAt = existing.peakPnlAt;
-      }
-      byPosition.set(snapshot.positionAddress, snapshot);
+      const address = position.positionPubkey.toBase58();
+      byPosition.set(address, createManualCloseSnapshot(position, byPosition.get(address)));
     }
-    fs.writeFileSync(
-      SNAPSHOT_FILE,
-      JSON.stringify(Array.from(byPosition.values()), null, 2),
-      "utf-8"
-    );
-    log("INFO", "Active position snapshots saved", { count: positions.length });
+    writeState(target, Array.from(byPosition.values()), true);
   } catch (err) {
-    log("ERROR", "Failed to save active position snapshots", {
-      error: String(err),
-    });
+    log("ERROR", "Failed to save active position snapshots", { error: String(err) });
   }
 }
 
-export function snapshotToManualExitRecord(
-  snapshot: ManualCloseSnapshot,
-  reason = "Manual close detected on-chain"
-): ExitRecord {
+export function snapshotToManualExitRecord(snapshot: ManualCloseSnapshot): ExitRecord {
   return {
     timestamp: new Date().toISOString(),
     exitSource: "MANUAL",
@@ -120,18 +81,19 @@ export function snapshotToManualExitRecord(
     poolAddress: snapshot.poolAddress,
     tokenXSymbol: snapshot.tokenXSymbol,
     tokenYSymbol: snapshot.tokenYSymbol,
-    receivedX: "0",
-    receivedY: "0",
-    pnlPercent: snapshot.pnlPercent,
-    pnlSol: snapshot.pnlSol,
+    receivedX: "N/A",
+    receivedY: "N/A",
+    pnlPercent: null,
+    pnlSol: null,
     peakPnlSol: snapshot.peakPnlSol,
     peakPnlPercent: snapshot.peakPnlPercent,
     peakPnlAt: snapshot.peakPnlAt,
-    totalFeeEarnedSol: snapshot.totalFeeEarnedSol,
+    estimatedFeeSol: snapshot.totalFeeEarnedSol,
+    totalFeeEarnedSol: null,
     depositValueSol: snapshot.depositValueSol,
     dryRun: false,
     swapSuccess: null,
-    swapReason: reason,
-    estimated: true,
+    swapReason: "Manual close detected on-chain",
+    accounting: "unknown",
   };
 }

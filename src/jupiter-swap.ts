@@ -1,10 +1,11 @@
 import {
-  Connection,
+
   Keypair,
-  PublicKey,
+
   VersionedTransaction,
 } from "@solana/web3.js";
-import { getMint } from "@solana/spl-token";
+import { transactionSignature } from "./close-journal";
+import { formatUnits } from "./exit-proceeds";
 import { CONFIG } from "./config";
 import { log, logError } from "./logger";
 import { withRpcFallback } from "./rpc-manager";
@@ -44,9 +45,9 @@ export interface SwapResult {
   outputAmount: string;
   txSignature?: string;
   reason?: string;
+  quotedOutRaw?: string;
+  retryable?: boolean;
 }
-
-let tokenDecimalsCache: Record<string, number> | null = null;
 
 function getJupiterApis(): JupiterApi[] {
   if (CONFIG.jupiterApiKey) return JUPITER_APIS;
@@ -176,148 +177,39 @@ async function fetchJupiterSwapTransaction(
 
 async function executeJupiterUltraSwap(params: {
   inputMint: string;
-  outputMint: string;
   amount: bigint;
   wallet: Keypair;
-}): Promise<{ signature: string; outputAmount?: string }> {
-  if (!CONFIG.jupiterApiKey) {
-    throw new Error("JUPITER_API_KEY not configured");
-  }
-
+  beforeSubmit: (signature: string) => Promise<void>;
+}): Promise<string> {
   const qs = new URLSearchParams({
-    inputMint: params.inputMint,
-    outputMint: params.outputMint,
-    amount: params.amount.toString(),
-    taker: params.wallet.publicKey.toBase58(),
+    inputMint: params.inputMint, outputMint: SOL_MINT, amount: params.amount.toString(),
+    taker: params.wallet.publicKey.toBase58(), slippageBps: String(CONFIG.slippageBps),
   });
-  let lastErr = "";
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const orderRes = await fetch(`${JUPITER_ULTRA_API}/order?${qs.toString()}`, {
-        headers: getJupiterHeaders(),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!orderRes.ok) {
-        lastErr = `Jupiter Ultra order HTTP ${orderRes.status}${await readErrorBody(orderRes)}`;
-        throw new Error(lastErr);
-      }
-
-      const order = (await orderRes.json()) as {
-        transaction?: string;
-        requestId?: string;
-        errorCode?: string;
-        errorMessage?: string;
-      };
-      if (order.errorCode || order.errorMessage) {
-        lastErr = `Jupiter Ultra order error: ${order.errorCode || ""} ${order.errorMessage || ""}`.trim();
-        throw new Error(lastErr);
-      }
-      if (!order.transaction || !order.requestId) {
-        lastErr = "Jupiter Ultra order response missing transaction/requestId";
-        throw new Error(lastErr);
-      }
-
-      const tx = VersionedTransaction.deserialize(
-        Buffer.from(order.transaction, "base64")
-      );
-      tx.sign([params.wallet]);
-      const signedTransaction = Buffer.from(tx.serialize()).toString("base64");
-
-      const executeRes = await fetch(`${JUPITER_ULTRA_API}/execute`, {
-        method: "POST",
-        headers: getJupiterHeaders(true),
-        body: JSON.stringify({
-          signedTransaction,
-          requestId: order.requestId,
-        }),
-        signal: AbortSignal.timeout(20000),
-      });
-      if (!executeRes.ok) {
-        lastErr = `Jupiter Ultra execute HTTP ${executeRes.status}${await readErrorBody(executeRes)}`;
-        throw new Error(lastErr);
-      }
-
-      const executed = (await executeRes.json()) as {
-        status?: string;
-        signature?: string;
-        outputAmountResult?: string;
-        code?: string;
-        error?: string;
-      };
-      if (executed.status === "Failed" || executed.error) {
-        lastErr = `Jupiter Ultra execute failed: ${executed.code || executed.error || "unknown"}`;
-        throw new Error(lastErr);
-      }
-      if (!executed.signature) {
-        lastErr = "Jupiter Ultra execute response missing signature";
-        throw new Error(lastErr);
-      }
-
-      return {
-        signature: executed.signature,
-        outputAmount: executed.outputAmountResult,
-      };
-    } catch (err) {
-      lastErr = err instanceof Error ? err.message : String(err);
-      if (attempt < 2) {
-        const delayMs = 1500 * attempt;
-        log("WARN", `Jupiter Ultra attempt ${attempt}/2 failed, retrying`, {
-          error: lastErr,
-          delayMs,
-        });
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-    }
+  const response = await fetch(`${JUPITER_ULTRA_API}/order?${qs}`, {
+    headers: getJupiterHeaders(), signal: AbortSignal.timeout(12000),
+  });
+  if (!response.ok) throw new Error(`Ultra order HTTP ${response.status}`);
+  const order = await response.json() as {
+    transaction?: string; requestId?: string; inAmount?: string; outAmount?: string;
+    inputMint?: string; outputMint?: string; slippageBps?: number;
+  };
+  if (!order.transaction || !order.requestId || order.inAmount !== params.amount.toString() ||
+      order.inputMint !== params.inputMint || order.outputMint !== SOL_MINT ||
+      order.slippageBps === undefined || !Number.isInteger(order.slippageBps) ||
+      order.slippageBps < 0 || order.slippageBps > CONFIG.slippageBps) {
+    throw new Error("Ultra order cannot verify input or slippage");
   }
-
-  throw new Error(lastErr || "Jupiter Ultra unavailable");
+  const tx = VersionedTransaction.deserialize(Buffer.from(order.transaction, "base64"));
+  tx.sign([params.wallet]);
+  await params.beforeSubmit(transactionSignature(tx));
+  const executed = await fetch(`${JUPITER_ULTRA_API}/execute`, {
+    method: "POST", headers: getJupiterHeaders(true),
+    body: JSON.stringify({ signedTransaction: Buffer.from(tx.serialize()).toString("base64"), requestId: order.requestId }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!executed.ok) throw new Error(`Ultra execute HTTP ${executed.status}`);
+  return order.outAmount ?? "";
 }
-
-async function getTokenDecimals(
-  mint: string,
-  connection: Connection
-): Promise<number> {
-  if (mint === SOL_MINT) return 9;
-  if (mint === USDC_MINT) return 6;
-
-  // Try Jupiter token list first (avoids RPC 429)
-  if (!tokenDecimalsCache) {
-    try {
-      const res = await fetch("https://token.jup.ag/all", {
-        signal: AbortSignal.timeout(10000),
-      });
-      const data = (await res.json()) as Array<{ address: string; symbol: string; decimals: number }>;
-      tokenDecimalsCache = {};
-      for (const t of data) {
-        tokenDecimalsCache[t.address] = t.decimals;
-      }
-    } catch {
-      throw new Error(`Failed to fetch Jupiter token list for decimals lookup`);
-    }
-  }
-  if (tokenDecimalsCache[mint] !== undefined) {
-    return tokenDecimalsCache[mint];
-  }
-
-  // Fallback: try RPC with retry on 429
-  let lastErr: Error | undefined;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const mintPubkey = new PublicKey(mint);
-      const info = await withRpcFallback(conn => getMint(conn, mintPubkey));
-      return info.decimals;
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
-      if (attempt === 0) {
-        log("WARN", "RPC getMint failed, retrying after 2s", { mint });
-        await new Promise(r => setTimeout(r, 2000));
-      }
-    }
-  }
-  throw lastErr || new Error(`Failed to fetch decimals for ${mint}`);
-}
-
 async function getTokenValueUsd(
   mint: string,
   rawAmount: string,
@@ -378,171 +270,68 @@ async function fetchDexScreenerPrice(mint: string): Promise<number | null> {
 export async function autoSwapAfterExit(params: {
   receivedTokenMint: string;
   receivedTokenSymbol: string;
-  receivedAmount: string;
+  rawAmount: bigint;
   wallet: Keypair;
-  connection: Connection;
   dryRun: boolean;
-  tokenDecimals?: number;
+  tokenDecimals: number;
+  verifyAndRecord: (signature: string) => Promise<void>;
 }): Promise<SwapResult> {
+  const { rawAmount, tokenDecimals, receivedTokenMint, wallet } = params;
   const result: SwapResult = {
-    success: false,
-    inputMint: params.receivedTokenMint,
-    inputSymbol: params.receivedTokenSymbol,
-    inputAmount: params.receivedAmount,
-    outputAmount: "0",
-    reason: "",
+    success: false, inputMint: receivedTokenMint, inputSymbol: params.receivedTokenSymbol,
+    inputAmount: formatUnits(rawAmount, tokenDecimals), outputAmount: "N/A", retryable: true,
   };
-
-  // Skip if token is SOL or USDC
-  if (
-    params.receivedTokenMint === SOL_MINT ||
-    params.receivedTokenMint === USDC_MINT
-  ) {
-    result.success = true;
-    result.reason = `${params.receivedTokenSymbol} is SOL/USDC, no swap needed`;
-    return result;
+  if (receivedTokenMint === SOL_MINT || receivedTokenMint === USDC_MINT || rawAmount === 0n) {
+    return { ...result, success: true, outputAmount: "0", reason: "No eligible exit proceeds to swap" };
   }
-
-  // Get token decimals — use pool metadata if provided, otherwise fallback to lookup
-  let decimals: number;
-  if (params.tokenDecimals !== undefined) {
-    decimals = params.tokenDecimals;
-  } else {
-    try {
-      decimals = await getTokenDecimals(params.receivedTokenMint, params.connection);
-    } catch (err) {
-      result.reason = `Failed to get token decimals: ${err instanceof Error ? err.message : String(err)}`;
-      return result;
-    }
-  }
-
-  // Re-fetch actual token balance from wallet after exit
-  let rawAmount: bigint;
   try {
-    const tokenAccounts = await withRpcFallback(conn =>
-      conn.getParsedTokenAccountsByOwner(params.wallet.publicKey, {
-        mint: new PublicKey(params.receivedTokenMint),
-      })
-    );
-    const balance = tokenAccounts.value[0]?.account.data.parsed.info.tokenAmount;
-    if (!balance || balance.amount === "0") {
-      result.reason = `No ${params.receivedTokenSymbol} balance in wallet after exit`;
-      return result;
+    const usdValue = await getTokenValueUsd(receivedTokenMint, rawAmount.toString(), tokenDecimals);
+    if (!usdValue) return { ...result, reason: "Token price unavailable, swap skipped" };
+    if (usdValue < CONFIG.autoSwapMinUsd) {
+      return { ...result, retryable: false, reason: `Exit proceeds below $${CONFIG.autoSwapMinUsd} minimum` };
     }
-    rawAmount = BigInt(balance.amount);
-    decimals = balance.decimals;
-    result.inputAmount = (Number(rawAmount) / Math.pow(10, decimals)).toFixed(decimals);
-  } catch (err) {
-    result.reason = `Failed to fetch token balance: ${err instanceof Error ? err.message : String(err)}`;
-    return result;
-  }
+    const beforeSubmit = async (signature: string) => {
+      await params.verifyAndRecord(signature);
+      result.txSignature = signature;
+      result.retryable = false;
+    };
 
-  // Check minimum value — only block swap if we KNOW the value is below threshold.
-  // If USD value is unknown (0 from no price available), skip cleanly without failing exit.
-  const usdValue = await getTokenValueUsd(
-    params.receivedTokenMint,
-    rawAmount.toString(),
-    decimals
-  );
-  if (usdValue > 0 && usdValue < CONFIG.autoSwapMinUsd) {
-    result.reason = `${params.receivedTokenSymbol} value $${usdValue.toFixed(3)} below $${CONFIG.autoSwapMinUsd.toFixed(2)} minimum`;
-    return result;
-  }
-  if (usdValue === 0) {
-    result.reason = `no USD price available for ${params.receivedTokenSymbol}, swap skipped`;
-    log("WARN", result.reason, {
-      mint: params.receivedTokenMint,
-      rawAmount: rawAmount.toString(),
-    });
-    return result;
-  }
-
-  if (!params.dryRun && CONFIG.jupiterApiKey) {
-    try {
-      const ultra = await executeJupiterUltraSwap({
-        inputMint: params.receivedTokenMint,
-        outputMint: SOL_MINT,
-        amount: rawAmount,
-        wallet: params.wallet,
-      });
-      const ultraOutAmount = ultra.outputAmount
-        ? Number(ultra.outputAmount) / 10 ** 9
-        : 0;
-      if (ultraOutAmount > 0) {
-        result.outputAmount = ultraOutAmount.toFixed(6);
+    if (!params.dryRun && CONFIG.jupiterApiKey) {
+      try {
+        result.quotedOutRaw = await executeJupiterUltraSwap({
+          inputMint: receivedTokenMint, amount: rawAmount, wallet, beforeSubmit,
+        });
+      } catch (err) {
+        if (result.txSignature) throw err;
+        log("WARN", "Ultra unavailable before submission, trying Swap API");
       }
-      result.success = true;
-      result.txSignature = ultra.signature;
-      result.reason = "Jupiter Ultra swap executed";
-      log("EXIT", "Auto-swap confirmed via Jupiter Ultra", {
-        signature: ultra.signature,
-        input: `${result.inputAmount} ${params.receivedTokenSymbol}`,
-        output: result.outputAmount,
-      });
-      return result;
-    } catch (err) {
-      log("WARN", "Jupiter Ultra auto-swap failed, falling back to Swap API", {
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
-  }
-
-  // Get Jupiter quote
-  let quote: any;
-  let quoteApi: JupiterApi;
-  try {
-    const quoted = await fetchJupiterQuote({
-      inputMint: params.receivedTokenMint,
-      outputMint: SOL_MINT,
-      amount: rawAmount,
-      slippageBps: CONFIG.slippageBps,
-    });
-    quote = quoted.quote;
-    quoteApi = quoted.api;
-  } catch (err) {
-    result.reason = `Jupiter quote failed: ${err instanceof Error ? err.message : String(err)}`;
-    return result;
-  }
-
-  const outAmount = parseFloat(quote.outAmount) / 10 ** 9;
-  result.outputAmount = outAmount.toFixed(6);
-
-  if (params.dryRun) {
+    if (!result.txSignature) {
+      const { quote, api } = await fetchJupiterQuote({
+        inputMint: receivedTokenMint, outputMint: SOL_MINT, amount: rawAmount, slippageBps: CONFIG.slippageBps,
+      });
+      if (quote.inAmount !== rawAmount.toString() || quote.inputMint !== receivedTokenMint ||
+          quote.outputMint !== SOL_MINT || quote.swapMode !== "ExactIn" ||
+          !Number.isInteger(quote.slippageBps) || quote.slippageBps < 0 || quote.slippageBps > CONFIG.slippageBps ||
+          !/^\d+$/.test(quote.outAmount)) throw new Error("Quote does not match the bounded exit swap");
+      result.quotedOutRaw = quote.outAmount;
+      if (params.dryRun) {
+        return { ...result, success: true, outputAmount: formatUnits(BigInt(quote.outAmount), 9), reason: "DRY RUN — swap simulated" };
+      }
+      const encoded = await fetchJupiterSwapTransaction(api, quote, wallet.publicKey.toBase58());
+      const tx = VersionedTransaction.deserialize(Buffer.from(encoded, "base64"));
+      tx.sign([wallet]);
+      await beforeSubmit(transactionSignature(tx));
+      await withRpcFallback(conn => conn.sendTransaction(tx, { skipPreflight: false, maxRetries: 2 }));
+    }
+    const signature = result.txSignature!;
+    const confirmation = await withRpcFallback(conn => conn.confirmTransaction(signature, CONFIG.commitment === "finalized" ? "finalized" : "confirmed"));
+    if (confirmation.value.err !== null) throw new Error("Swap transaction failed on-chain");
     result.success = true;
-    result.reason = "DRY RUN — swap simulated";
-    return result;
-  }
-
-  // Execute swap
-  try {
-    const swapTransaction = await fetchJupiterSwapTransaction(
-      quoteApi,
-      quote,
-      params.wallet.publicKey.toBase58()
-    );
-    const tx = VersionedTransaction.deserialize(
-      Buffer.from(swapTransaction, "base64")
-    );
-    tx.sign([params.wallet]);
-
-    const sig = await withRpcFallback(conn => conn.sendTransaction(tx, {
-      skipPreflight: false,
-      maxRetries: 2,
-    }));
-
-    await withRpcFallback(conn => conn.confirmTransaction(sig, CONFIG.commitment));
-
-    result.success = true;
-    result.txSignature = sig;
-    log("EXIT", "Auto-swap confirmed", {
-      signature: sig,
-      input: `${params.receivedAmount} ${params.receivedTokenSymbol}`,
-      output: `${result.outputAmount} SOL`,
-    });
+    result.reason = "Swap confirmed";
   } catch (err) {
-    result.reason = `Swap execution failed: ${err instanceof Error ? err.message : String(err)}`;
-    logError("Auto-swap failed", err);
+    result.reason = err instanceof Error ? err.message : String(err);
+    logError("Auto-swap incomplete", err);
   }
-
   return result;
 }

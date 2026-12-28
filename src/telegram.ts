@@ -16,6 +16,7 @@ import {
   handleCancelCommand,
   pendingInput,
   isAuthorized,
+  hasPreviewInput,
 } from "./telegram-menu";
 
 const TELEGRAM_API = "https://api.telegram.org";
@@ -69,7 +70,7 @@ export async function setupBotCommands(): Promise<void> {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           commands: [
-            { command: "menu", description: "⚙️ Bot Configuration" },
+            { command: "menu", description: "ExitBot LP Manager" },
             { command: "positions", description: "📍 Active Positions" },
             { command: "recap", description: "📋 Exit History Recap" },
             { command: "status", description: "📊 Bot Status" },
@@ -105,7 +106,7 @@ export async function setupBotCommands(): Promise<void> {
   }
 }
 
-async function sendMessage(text: string): Promise<void> {
+export async function sendMessage(text: string): Promise<void> {
   if (!enabled) return;
   try {
     const url = `${TELEGRAM_API}/bot${CONFIG.telegramBotToken}/sendMessage`;
@@ -549,9 +550,10 @@ async function getUpdates(offset: number): Promise<any[]> {
 }
 
 async function handleUpdate(update: any): Promise<void> {
-  const chatId =
-    update.message?.chat?.id ?? update.callback_query?.message?.chat?.id;
-  if (!chatId || !isAuthorized(chatId)) return;
+  const chat = update.message?.chat ?? update.callback_query?.message?.chat;
+  const sender = update.message?.from ?? update.callback_query?.from;
+  const chatId = chat?.id;
+  if (!chatId || chat.type !== "private" || sender?.id !== chatId || !isAuthorized(chatId)) return;
 
   if (update.callback_query) {
     const msgId = update.callback_query.message?.message_id;
@@ -567,7 +569,7 @@ async function handleUpdate(update: any): Promise<void> {
   const text = (update.message?.text ?? "").trim();
   if (!text) return;
 
-  if (pendingInput.has(chatId)) {
+  if (pendingInput.has(chatId) || hasPreviewInput(chatId)) {
     await handleTextInput(chatId, text);
     return;
   }

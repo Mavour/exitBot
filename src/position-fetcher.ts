@@ -1,20 +1,12 @@
 import {
-  Connection,
   PublicKey,
 } from "@solana/web3.js";
 import DLMM from "@meteora-ag/dlmm";
 import { log, logError } from "./logger";
 import { withRpcFallback } from "./rpc-manager";
 
-export interface PNLData {
-  depositValueSol: number;
-  currentValueSol: number;
-  totalFeeEarnedSol: number;
-  withdrawalValueSol: number;
-  pnlSol: number;
-  pnlPercent: number;
-  source?: "meteora_position_api" | "meteora_position_formula" | "meteora_portfolio";
-}
+import { PNLData, freshPnl, pnlMaxAgeMs, validPnl } from "./pnl-freshness";
+export type { PNLData } from "./pnl-freshness";
 
 export interface ActivePosition {
   poolAddress: PublicKey;
@@ -36,8 +28,13 @@ export interface ActivePosition {
   activeBinId: number | null;
   pnl: PNLData | null;
   openedAtMs?: number;
+  activePrice?: number;
+  binObservedAtMs?: number;
+  bins?: { id: number; liquidity: string }[];
+  displayPnl?: PNLData | null;
 }
 
+import { CONFIG } from "./config";
 import { markPositionRefresh } from "./api-health";
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -80,7 +77,7 @@ async function resolveTokenSymbol(
 }
 
 function parsePortfolioPoolPNL(
-  poolData: Record<string, unknown>
+  poolData: Record<string, unknown>, observedAtMs: number
 ): PNLData | null {
   try {
     const pnlSolStr = (poolData as any).pnlSol;
@@ -89,7 +86,7 @@ function parsePortfolioPoolPNL(
     const depositStr = (poolData as any).totalDepositSol;
     const balanceStr = (poolData as any).balancesSol;
 
-    if (pnlSolStr == null) return null;
+    if ([pnlSolStr, pnlPctStr, feeStr, depositStr, balanceStr].some(v => firstFiniteNumber(v) === null)) return null;
 
     const pnlSol = Number(pnlSolStr);
     const pnlPercent = pnlPctStr != null ? Number(pnlPctStr) : 0;
@@ -97,59 +94,19 @@ function parsePortfolioPoolPNL(
     const depositValueSol = depositStr != null ? Number(depositStr) : 0;
     const currentValueSol = balanceStr != null ? Number(balanceStr) : 0;
 
-    if (!Number.isFinite(pnlSol)) return null;
-
-    return { depositValueSol, currentValueSol, totalFeeEarnedSol, withdrawalValueSol: 0, pnlSol, pnlPercent, source: "meteora_portfolio" };
+    const pnl = { depositValueSol, currentValueSol, totalFeeEarnedSol, withdrawalValueSol: 0, pnlSol, pnlPercent, source: "meteora_portfolio" as const, observedAtMs };
+    return validPnl(pnl) ? pnl : null;
   } catch {
     return null;
   }
 }
 
-function pnlNumber(value: unknown, fallback = 0): number {
-  const parsed = Number.parseFloat(String(value ?? ""));
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
 function firstFiniteNumber(...values: unknown[]): number | null {
   for (const value of values) {
-    const parsed = Number.parseFloat(String(value ?? ""));
+    const parsed = typeof value === "number" || typeof value === "string" && value.trim() ? Number(value) : NaN;
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
-}
-
-function calculatePnl({
-  balance,
-  withdrawals,
-  claimableFees,
-  claimedFees,
-  deposits,
-}: {
-  balance: unknown;
-  withdrawals: unknown;
-  claimableFees: unknown;
-  claimedFees: unknown;
-  deposits: unknown;
-}): { deposits: number; balance: number; withdrawals: number; claimableFees: number; claimedFees: number; pnl: number; pnlPct: number | null } {
-  const normalized = {
-    balance: pnlNumber(balance),
-    withdrawals: pnlNumber(withdrawals),
-    claimableFees: pnlNumber(claimableFees),
-    claimedFees: pnlNumber(claimedFees),
-    deposits: pnlNumber(deposits),
-  };
-  const pnl =
-    normalized.balance +
-    normalized.withdrawals +
-    normalized.claimableFees +
-    normalized.claimedFees -
-    normalized.deposits;
-
-  return {
-    ...normalized,
-    pnl,
-    pnlPct: normalized.deposits > 0 ? (pnl / normalized.deposits) * 100 : null,
-  };
 }
 
 function readPath(data: any, path: string): unknown {
@@ -158,77 +115,65 @@ function readPath(data: any, path: string): unknown {
 
 async function fetchPositionPnlRows(
   poolAddress: string,
-  walletAddress: string
+  walletAddress: string,
+  addresses: string[],
+  maxAgeMs: number
 ): Promise<Map<string, Record<string, any>>> {
-  const url =
-    `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl` +
-    `?user=${walletAddress}&status=open&pageSize=100&page=1`;
-
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      log("WARN", "Meteora position PNL API returned non-OK", {
-        poolAddress,
-        status: res.status,
-        body: body.slice(0, 160),
-      });
-      return new Map();
-    }
-
-    const data = await res.json() as any;
-    const rows = data?.positions ?? data?.data;
-    if (!Array.isArray(rows)) return new Map();
-
-    const byPosition = new Map<string, Record<string, any>>();
-    for (const row of rows) {
-      const address = row.positionAddress ?? row.address ?? row.position;
-      if (typeof address === "string" && address) {
-        byPosition.set(address, row);
+  const url = `https://dlmm.datapi.meteora.ag/positions/${poolAddress}/pnl?user=${walletAddress}&status=open&pageSize=100&page=1`;
+  const byPosition = new Map<string, Record<string, any>>();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const requestedAt = Date.now();
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(10000), headers: { "Cache-Control": "no-cache" } });
+      if (!res.ok) {
+        log("WARN", "Meteora position PNL API returned non-OK", { poolAddress, status: res.status });
+        continue;
       }
+      const data = await res.json() as any;
+      const rows = data?.positions ?? data?.data;
+      if (!Array.isArray(rows)) continue;
+      const queriedAt = requestedAt - Math.max(0, Number(res.headers.get("age") ?? 0)) * 1000;
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const address = row.positionAddress ?? row.address ?? row.position;
+        if (!addresses.includes(address)) continue;
+        const updated = row.pnlUpdatedAt ?? row.updatedAt;
+        const suppliedAt = typeof updated === "number" ? (updated < 1e12 ? updated * 1000 : updated) : Date.parse(updated);
+        const observedAtMs = updated == null ? queriedAt : suppliedAt <= Date.now() ? Math.min(queriedAt, suppliedAt) : NaN;
+        const item = { ...row, observedAtMs };
+        const prior = byPosition.get(address);
+        if (!prior || validPnl(parsePositionRowPNL(item)) && observedAtMs >= (prior.observedAtMs || 0)) byPosition.set(address, item);
+      }
+      if (addresses.every(address => freshPnl(parsePositionRowPNL(byPosition.get(address)), Date.now(), maxAgeMs))) break;
+    } catch (err) {
+      log("WARN", "Failed to fetch Meteora position PNL rows", { poolAddress, error: String(err) });
     }
-    return byPosition;
-  } catch (err) {
-    log("WARN", "Failed to fetch Meteora position PNL rows", {
-      poolAddress,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return new Map();
   }
+  return byPosition;
 }
 
-function parsePositionRowPNL(row: Record<string, any> | undefined): PNLData | null {
+export function parsePositionRowPNL(row: Record<string, any> | undefined): PNLData | null {
   if (!row) return null;
 
-  const unclaimedFees =
-    pnlNumber(readPath(row, "unrealizedPnl.unclaimedFeeTokenX.amountSol")) +
-    pnlNumber(readPath(row, "unrealizedPnl.unclaimedFeeTokenY.amountSol")) +
-    pnlNumber(readPath(row, "unrealizedPnl.unclaimedRewardTokenX.amountSol")) +
-    pnlNumber(readPath(row, "unrealizedPnl.unclaimedRewardTokenY.amountSol"));
-  const calculated = calculatePnl({
-    balance: readPath(row, "unrealizedPnl.balancesSol"),
-    withdrawals: readPath(row, "allTimeWithdrawals.total.sol"),
-    claimableFees: unclaimedFees,
-    claimedFees: readPath(row, "allTimeFees.total.sol"),
-    deposits: readPath(row, "allTimeDeposits.total.sol"),
-  });
-
+  const balance = firstFiniteNumber(readPath(row, "unrealizedPnl.balancesSol"));
+  const withdrawals = firstFiniteNumber(readPath(row, "allTimeWithdrawals.total.sol"));
+  const claimed = firstFiniteNumber(readPath(row, "allTimeFees.total.sol"));
+  const deposit = firstFiniteNumber(readPath(row, "allTimeDeposits.total.sol"));
+  if (balance === null || withdrawals === null || claimed === null || deposit === null || deposit <= 0) return null;
+  const feeFields = ["unclaimedFeeTokenX", "unclaimedFeeTokenY", "unclaimedRewardTokenX", "unclaimedRewardTokenY"];
+  const fees = feeFields.map(key => firstFiniteNumber(readPath(row, "unrealizedPnl." + key + ".amountSol")));
+  const unclaimed = fees.reduce<number>((sum, fee) => sum + (fee ?? 0), 0);
   const apiPnlSol = firstFiniteNumber(row.pnlSol);
-  const pnlSol = apiPnlSol ?? calculated.pnl;
-  const pnlPercent =
-    firstFiniteNumber(row.pnlSolPctChange, row.pnlPctChange, row.pnlPct) ??
-    (calculated.deposits > 0 ? (pnlSol / calculated.deposits) * 100 : null);
-  if (!Number.isFinite(pnlSol) || pnlPercent === null || !Number.isFinite(pnlPercent)) return null;
-
-  return {
-    depositValueSol: calculated.deposits,
-    currentValueSol: calculated.balance,
-    totalFeeEarnedSol: calculated.claimedFees + calculated.claimableFees,
-    withdrawalValueSol: calculated.withdrawals,
-    pnlSol,
-    pnlPercent,
-    source: apiPnlSol !== null ? "meteora_position_api" : "meteora_position_formula",
+  if (apiPnlSol === null && fees.slice(0, 2).some(fee => fee === null)) return null;
+  const pnlSol = apiPnlSol ?? balance + withdrawals + claimed + unclaimed - deposit;
+  const pnl = {
+    depositValueSol: deposit, currentValueSol: balance, totalFeeEarnedSol: claimed + unclaimed,
+    withdrawalValueSol: withdrawals, priorCashflowsSol: withdrawals + claimed,
+    pnlSol, pnlPercent: firstFiniteNumber(row.pnlSolPctChange, row.pnlPctChange, row.pnlPct) ?? pnlSol / deposit * 100,
+    source: apiPnlSol !== null ? "meteora_position_api" as const : "meteora_position_formula" as const,
+    observedAtMs: Number(row.observedAtMs),
   };
+  return validPnl(pnl) ? pnl : null;
 }
 
 function parsePositionOpenedAtMs(row: Record<string, any> | undefined): number | undefined {
@@ -265,8 +210,10 @@ function selectPNL({
     }
   }
 
-  if (positionRowPNL) return positionRowPNL;
-  if (portfolioPNL && poolPositionCount === 1) return portfolioPNL;
+  const now = Date.now();
+  const maxAge = pnlMaxAgeMs(CONFIG.pollIntervalMs);
+  if (freshPnl(positionRowPNL, now, maxAge)) return positionRowPNL;
+  if (poolPositionCount === 1 && freshPnl(portfolioPNL, now, maxAge)) return portfolioPNL;
 
   if (portfolioPNL) {
     log("WARN", "Position PNL unavailable; not using aggregated portfolio PNL for multi-position pool", {
@@ -281,29 +228,29 @@ function selectPNL({
 }
 
 export async function fetchAllActivePositions(
-  wallet: PublicKey,
-  connection: Connection
+  wallet: PublicKey
 ): Promise<ActivePosition[]> {
   const walletAddress = wallet.toBase58();
   const url = `https://dlmm.datapi.meteora.ag/portfolio/open?user=${walletAddress}`;
 
   log("INFO", "Fetching positions from Meteora Data API", { url });
 
+  const requestedAt = Date.now();
   let response: Response;
   try {
     response = await fetch(url, {
-      signal: AbortSignal.timeout(15000),
+      headers: { "Cache-Control": "no-cache" }, signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
     markPositionRefresh(false);
     logError("Failed to fetch positions from Meteora Data API", err);
-    return [];
+    throw new Error("Meteora portfolio data unavailable");
   }
 
   if (!response.ok) {
     markPositionRefresh(false);
     log("ERROR", `Meteora Data API returned ${response.status}`);
-    return [];
+    throw new Error("Meteora portfolio data unavailable");
   }
 
   let data: any;
@@ -312,12 +259,12 @@ export async function fetchAllActivePositions(
   } catch (err) {
     markPositionRefresh(false);
     logError("Failed to parse Meteora Data API response", err);
-    return [];
+    throw new Error("Meteora portfolio data unavailable");
   }
 
   if (!Array.isArray(data?.pools)) {
     markPositionRefresh(false);
-    return [];
+    throw new Error("Meteora portfolio data unavailable");
   }
   if (data.pools.length === 0) {
     markPositionRefresh(true);
@@ -363,15 +310,17 @@ export async function fetchAllActivePositions(
     }
 
     const { dlmmPool, positionsByUser, activeBin } = poolContext;
+    const binObservedAtMs = Date.now();
     let activeBinId: number | null = null;
     if (activeBin !== null) {
       activeBinId = activeBin.binId;
     }
 
-    const positionPnlRows = await fetchPositionPnlRows(pool.poolAddress, walletAddress);
+    const positionPnlRows = await fetchPositionPnlRows(pool.poolAddress, walletAddress, pool.listPositions, pnlMaxAgeMs(CONFIG.pollIntervalMs));
     const baseSymbol = await resolveTokenSymbol(pool.tokenXMint, pool.tokenX);
     const quoteSymbol = await resolveTokenSymbol(pool.tokenYMint, pool.tokenY);
     const poolPrice = Number(pool.poolPrice);
+    const poolPositionCount = Math.max(pool.listPositions.length, positionsByUser.userPositions.length);
 
     for (const posAddrStr of pool.listPositions) {
       const posPubkey = new PublicKey(posAddrStr);
@@ -442,12 +391,12 @@ export async function fetchAllActivePositions(
 
       const positionPnlRow = positionPnlRows.get(posAddrStr);
       const positionRowPNL = parsePositionRowPNL(positionPnlRow);
-      const portfolioPNL = parsePortfolioPoolPNL(pool);
-      const pnl = selectPNL({
+      const portfolioPNL = parsePortfolioPoolPNL(pool, requestedAt - Number(response.headers.get("age") ?? 0) * 1000);
+      const selected = selectPNL({
         positionAddress: posAddrStr,
         positionRowPNL,
         portfolioPNL,
-        poolPositionCount: pool.listPositions.length,
+        poolPositionCount,
       });
 
       positions.push({
@@ -471,7 +420,11 @@ export async function fetchAllActivePositions(
           toBinId: posInfo.upperBinId,
         },
         activeBinId,
-        pnl,
+        activePrice: activeBin ? Number(activeBin.pricePerToken) : undefined,
+        binObservedAtMs,
+        bins: posInfo.positionBinData.map(bin => ({ id: bin.binId, liquidity: bin.positionLiquidity })),
+        pnl: selected,
+        displayPnl: selected ?? positionRowPNL ?? (poolPositionCount === 1 ? portfolioPNL : null),
         openedAtMs: parsePositionOpenedAtMs(positionPnlRow),
       });
     }

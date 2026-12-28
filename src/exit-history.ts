@@ -1,69 +1,60 @@
-import * as fs from "fs";
-import * as path from "path";
+import { ExitRecord } from "./exit-record";
 import { log } from "./logger";
+import { readState, stateFile, writeState } from "./state-file";
+export type { ExitRecord } from "./exit-record";
 
-export interface ExitRecord {
-  timestamp: string;
-  exitSource?: "BOT" | "MANUAL";
-  closeAttribution?: "BOT_CONFIRMED" | "BOT_UNCONFIRMED_BUT_CLOSED" | "MANUAL_EXTERNAL";
-  triggerType?: "HARD_STOP_LOSS" | "RSI_BB" | "RSI_MACD" | "TRAILING_PROFIT" | "MANUAL";
-  positionAddress: string;
-  poolAddress: string;
-  tokenXSymbol: string;
-  tokenYSymbol: string;
-  receivedX: string;
-  receivedY: string;
-  pnlPercent: number;
-  pnlSol: number;
-  peakPnlSol?: number;
-  peakPnlPercent?: number;
-  peakPnlAt?: string;
-  totalFeeEarnedSol: number;
-  depositValueSol: number;
-  dryRun: boolean;
-  txSig?: string;
-  swapSuccess: boolean | null;
-  swapReason: string | null;
-  estimated?: boolean;
-  candleDataSource?: "GMGN" | "DEXPAPRIKA";
+const HISTORY_FILE = stateFile("exit-history");
+const readHistory = (file: string) => readState<ExitRecord[]>(file, [], (data) =>
+  Array.isArray(data) && data.every(r => r && typeof r.positionAddress === "string" && typeof r.timestamp === "string"));
+
+export function closeIds(r: ExitRecord): string[] {
+  return [
+    "position:" + r.positionAddress,
+    ...(r.closeId ? ["close:" + r.closeId] : []),
+    ...[r.txSig, ...(r.signatures ?? [])].filter(Boolean).map(s => "tx:" + s),
+  ];
 }
 
-const HISTORY_FILE = path.resolve(__dirname, "..", "logs", "exit-history.json");
+const accountingRank = (r: ExitRecord) =>
+  r.accounting === "reconciled" ? 3 : r.accounting === "estimate" ? 2 : r.accounting === "unknown" ? 1 : 0;
 
-function ensureDir(): void {
-  const dir = path.dirname(HISTORY_FILE);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+export function realExits(history: ExitRecord[], now = Date.now()): ExitRecord[] {
+  const seen = new Set<string>();
+  return history.filter(r => !r.dryRun && Number.isFinite(Date.parse(r.timestamp)) && Date.parse(r.timestamp) <= now)
+    .sort((a, b) => accountingRank(b) - accountingRank(a) || Date.parse(b.timestamp) - Date.parse(a.timestamp))
+    .filter(r => {
+      const ids = closeIds(r);
+      const duplicate = ids.some(id => seen.has(id));
+      ids.forEach(id => seen.add(id));
+      return !duplicate;
+    }).sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
 }
 
-export function saveExitRecord(record: ExitRecord): void {
-  try {
-    ensureDir();
-    let history: ExitRecord[] = [];
-    try {
-      const raw = fs.readFileSync(HISTORY_FILE, "utf-8");
-      history = JSON.parse(raw);
-      if (!Array.isArray(history)) history = [];
-    } catch {}
-    history.push(record);
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2), "utf-8");
-    log("INFO", "Exit record saved", { positionAddress: record.positionAddress });
-  } catch (err) {
-    log("ERROR", "Failed to save exit record", { error: String(err) });
-  }
+export function realizedPnl(record: ExitRecord): number | null {
+  return record.accounting === "reconciled" && !record.estimated && Number.isFinite(record.pnlSol) ? record.pnlSol : null;
+}
+
+export function saveExitRecord(record: ExitRecord, file = HISTORY_FILE): boolean {
+  const history = readHistory(file);
+  const ids = closeIds(record);
+  const index = history.findIndex(r => r.dryRun === record.dryRun && closeIds(r).some(id => ids.includes(id)));
+  if (index >= 0) {
+    const previous = history[index];
+    if (!record.receiptSent && accountingRank(previous) >= accountingRank(record)) return false;
+    history[index] = { ...record, receiptSent: previous.receiptSent || record.receiptSent };
+  } else history.push(record);
+  writeState(file, history, true);
+  return true;
 }
 
 export function getExitHistory(): ExitRecord[] {
-  try {
-    const raw = fs.readFileSync(HISTORY_FILE, "utf-8");
-    const data = JSON.parse(raw);
-    return Array.isArray(data) ? data : [];
-  } catch {
+  try { return readHistory(HISTORY_FILE); }
+  catch (err) {
+    log("ERROR", "Exit history unavailable", { error: String(err) });
     return [];
   }
 }
 
 export function hasExitRecord(positionAddress: string): boolean {
-  return getExitHistory().some((r) => r.positionAddress === positionAddress);
+  return getExitHistory().some(r => !r.dryRun && r.positionAddress === positionAddress);
 }

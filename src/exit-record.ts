@@ -1,0 +1,35 @@
+export interface ExitRecord {
+  timestamp: string;
+  closeId?: string;
+  signatures?: string[];
+  exitSource?: "BOT" | "MANUAL";
+  closeAttribution?: "BOT_CONFIRMED" | "BOT_UNCONFIRMED_BUT_CLOSED" | "MANUAL_EXTERNAL";
+  triggerType?: "HARD_STOP_LOSS" | "RSI_BB" | "RSI_MACD" | "TRAILING_PROFIT" | "MANUAL";
+  positionAddress: string;
+  poolAddress: string;
+  tokenXSymbol: string;
+  tokenYSymbol: string;
+  receivedX: string;
+  receivedY: string;
+  pnlPercent: number | null;
+  pnlSol: number | null;
+  peakPnlSol?: number;
+  peakPnlPercent?: number;
+  peakPnlAt?: string;
+  totalFeeEarnedSol: number | null;
+  depositValueSol: number | null;
+  exitValueSol?: number | null;
+  networkFeeSol?: number | null;
+  rentNetSol?: number | null;
+  slippageBps?: number | null;
+  estimatedFeeSol?: number | null;
+  accounting?: "reconciled" | "estimate" | "unknown";
+  receiptSent?: boolean;
+  chart?: number[];
+  dryRun: boolean;
+  txSig?: string;
+  swapSuccess: boolean | null;
+  swapReason: string | null;
+  estimated?: boolean;
+  candleDataSource?: "GMGN" | "DEXPAPRIKA";
+}

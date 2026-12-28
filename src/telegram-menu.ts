@@ -3,10 +3,10 @@ import { CONFIG } from "./config";
 import { wallet } from "./wallet";
 import { connection } from "./wallet";
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
-import { getExitHistory, ExitRecord } from "./exit-history";
-import { getTrackedPositionsSnapshot } from "./tracked-state";
-import { renderRangeBar } from "./range-bar";
-import { escapeHtml, shortenAddress } from "./telegram-format";
+import { getExitHistory, ExitRecord, realExits } from "./exit-history";
+import { exitTotals, reportAmount, reportPnl, sol, witaTime } from "./lp-report";
+import { handleLpMenu, hasPreviewInput, managerMenu, receivePreviewInput } from "./lp-menu";
+import { escapeHtml } from "./telegram-format";
 import path from "path";
 import fs from "fs";
 import { execSync } from "child_process";
@@ -453,12 +453,7 @@ function buildMainMenuKeyboard() {
 
 export async function handleMenuCommand(chatId: number): Promise<void> {
   if (!isAuthorized(chatId)) return;
-  const keyboard = buildMainMenuKeyboard();
-  await sendTelegramMessage(
-    "⚙️ Bot Configuration",
-    String(chatId),
-    keyboard
-  );
+  await sendTelegramMessage("<b>ExitBot · LP Manager</b>", String(chatId), managerMenu());
 }
 
 export async function handleStatusCommand(chatId: number): Promise<void> {
@@ -492,6 +487,26 @@ export async function handleCallbackQuery(
 ): Promise<void> {
   if (!isAuthorized(chatId)) return;
 
+  if (callbackData.startsWith("lp_")) {
+    await answerCallbackQuery(callbackQueryId, "");
+    if (callbackData === "lp_settings") {
+      await sendTelegramMessage("⚙️ Bot Configuration", String(chatId), buildMainMenuKeyboard());
+    } else if (callbackData === "lp_history") {
+      await handleRecapCommand(chatId);
+    } else {
+      const edit = callbackData.startsWith("lp_cal:e:");
+      const data = edit ? callbackData.replace("lp_cal:e:", "lp_cal:") : callbackData;
+      try {
+        await handleLpMenu(chatId, data, (text, markup) => sendTelegramMessage(text, String(chatId), markup),
+          edit || data === "lp_drf" || data.startsWith("lp_rf:") ? messageId : undefined);
+      } catch (err) {
+        logError("LP Manager callback failed", err);
+        await sendTelegramMessage("Data LP Manager belum tersedia. Coba buka ulang /menu.", String(chatId));
+      }
+    }
+    return;
+  }
+
   if (callbackData === "close") {
     await answerCallbackQuery(callbackQueryId, "Menu closed");
     return;
@@ -516,7 +531,7 @@ export async function handleCallbackQuery(
         return;
       }
 
-      const history = getExitHistory();
+      const history = realExits(getExitHistory());
       const totalPages = Math.ceil(history.length / ITEMS_PER_PAGE) || 1;
 
       let balanceSol = 0;
@@ -567,6 +582,15 @@ export async function handleTextInput(
   text: string
 ): Promise<void> {
   if (!isAuthorized(chatId)) return;
+
+  if (hasPreviewInput(chatId)) {
+    await receivePreviewInput(chatId, text, (value, markup) => sendTelegramMessage(value, String(chatId), markup));
+    return;
+  }
+  if (text === "/cancel") {
+    await handleCancelCommand(chatId);
+    return;
+  }
 
   const pending = pendingInput.get(chatId);
   if (!pending) return;
@@ -626,59 +650,10 @@ export async function handleCancelCommand(chatId: number): Promise<void> {
 
 export async function handlePositionsCommand(chatId: number): Promise<void> {
   if (!isAuthorized(chatId)) return;
-
-  await sendTelegramMessage("🔄 Fetching positions...", String(chatId));
-
-  const positions = getTrackedPositionsSnapshot();
-
-  if (positions.length === 0) {
-    await sendTelegramMessage("📍 No active positions being monitored.", String(chatId));
-    return;
-  }
-
-  let totalValue = 0;
-  const lines: string[] = [`<b>📍 Active Positions (${positions.length})</b>`, ""];
-
-  for (const pos of positions) {
-    const positionAddress = pos.positionPubkey.toBase58();
-    const shortPos = shortenAddress(positionAddress);
-    const isOOR = !pos.isInRange;
-    const pnlMissing = pos.pnl === null || pos.pnl === undefined;
-
-    const balance = pos.pnl?.currentValueSol ?? 0;
-    const pnlSol = pos.pnl?.pnlSol ?? 0;
-    const pnlPct = pos.pnl?.pnlPercent ?? 0;
-    const fees = pos.pnl?.totalFeeEarnedSol ?? 0;
-
-    totalValue += balance;
-
-    lines.push(
-      `<b>${escapeHtml(pos.tokenXSymbol)}/${escapeHtml(pos.tokenYSymbol)}</b>`,
-      `   Position: <code>${escapeHtml(shortPos)}</code>`,
-      pnlMissing
-        ? `   Balance: N/A`
-        : `   Balance: ${balance.toFixed(4)} SOL`,
-      pnlMissing
-        ? `   PNL: N/A`
-        : `   PNL: ${pnlSol >= 0 ? "🟢 +" : "🔴 "}${pnlSol.toFixed(7)} SOL (${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(4)}%)`,
-      pnlMissing
-        ? `   Fees: N/A`
-        : `   Fees: ${fees.toFixed(6)} SOL`,
-      `   Status: ${isOOR ? "⚠️ Out of Range" : "✅ In Range"}`,
-      `   <code>${renderRangeBar(pos.activeBinId, pos.binRange.fromBinId, pos.binRange.toBinId)}</code>`,
-      `   ${"─".repeat(16)}`,
-    );
-  }
-
-  lines.push(`💼 <b>Total Value: ${totalValue.toFixed(4)} SOL</b>`);
-  await sendTelegramMessage(lines.join("\n"), String(chatId));
+  await handleLpMenu(chatId, "lp_positions", (text, markup) => sendTelegramMessage(text, String(chatId), markup));
 }
 
-const ITEMS_PER_PAGE = 10;
-
-function isEstimatedManualRecord(record: ExitRecord): boolean {
-  return record.estimated === true || record.exitSource === "MANUAL";
-}
+const ITEMS_PER_PAGE = 8;
 
 function buildRecapKeyboard(page: number, totalPages: number) {
   const row: any[] = [];
@@ -709,69 +684,31 @@ function buildRecapKeyboard(page: number, totalPages: number) {
 }
 
 function formatRecapLines(history: ExitRecord[], page: number): string[] {
-  const totalCount = history.length;
-  const officialHistory = history.filter((r) => !isEstimatedManualRecord(r));
-  const estimatedCount = history.length - officialHistory.length;
-  const totalPnlSol = officialHistory.reduce((sum, r) => sum + r.pnlSol, 0);
-  const totalFees = officialHistory.reduce((sum, r) => sum + r.totalFeeEarnedSol, 0);
-  const pnlSign = totalPnlSol >= 0 ? "🟢 +" : "🔴 ";
-  const totalPages = Math.ceil(totalCount / ITEMS_PER_PAGE) || 1;
-
-  const lines: string[] = [
-    "<b>📋 Exit Recap</b>",
-    "",
-    `Total Closed: ${totalCount}`,
-    `Total PNL: ${pnlSign}${totalPnlSol.toFixed(4)} SOL`,
-    `Total Fees Earned: ${totalFees.toFixed(4)} SOL`,
-    ...(estimatedCount > 0 ? [`Manual estimates excluded: ${estimatedCount}`] : []),
-    "",
-    `── Page ${page + 1}/${totalPages} ──`,
+  const totals = exitTotals(history);
+  const lines = [
+    "<b>ExitBot · Riwayat</b>",
+    `Close ${history.length} · P/L ${reportAmount(totals)} · ${totals.unknown} N/A`,
+    `Halaman ${page + 1}/${Math.ceil(history.length / ITEMS_PER_PAGE) || 1}`,
     "",
   ];
-
-  const start = page * ITEMS_PER_PAGE;
-  const end = Math.min(start + ITEMS_PER_PAGE, totalCount);
-  const pageItems = history.slice(start, end);
-
-  for (let i = 0; i < pageItems.length; i++) {
-    const r = pageItems[i];
-    const num = start + i + 1;
-    const pnlSign = r.pnlSol >= 0 ? "🟢 +" : "🔴 ";
-    const pnlPctSign = r.pnlPercent >= 0 ? "+" : "";
-    const peakPnlSign = (r.peakPnlSol ?? 0) >= 0 ? "🟢 +" : "🔴 ";
-    const peakPnlPctSign = (r.peakPnlPercent ?? 0) >= 0 ? "+" : "";
-    const date = r.timestamp.slice(0, 16).replace("T", " ");
-    const estimatedManual = isEstimatedManualRecord(r);
+  for (const r of history.slice(page * ITEMS_PER_PAGE, (page + 1) * ITEMS_PER_PAGE)) {
+    const pair = escapeHtml((r.tokenXSymbol + "/" + r.tokenYSymbol).slice(0, 42));
+    const value = reportPnl(r);
+    const tx = r.txSig && /^[1-9A-HJ-NP-Za-km-z]{40,90}$/.test(r.txSig)
+      ? ` · <a href="https://solscan.io/tx/${r.txSig}">Tx</a>` : "";
     lines.push(
-      `${num}. <b>${r.tokenXSymbol}/${r.tokenYSymbol}</b>`,
-      estimatedManual
-        ? `   PNL: estimate ${pnlSign}${r.pnlSol.toFixed(4)} SOL (${pnlPctSign}${r.pnlPercent.toFixed(2)}%)`
-        : `   PNL: ${pnlSign}${r.pnlSol.toFixed(4)} SOL (${pnlPctSign}${r.pnlPercent.toFixed(2)}%)`,
-      estimatedManual
-        ? `   Fees: estimate ${r.totalFeeEarnedSol.toFixed(4)} SOL`
-        : `   Fees: ${r.totalFeeEarnedSol.toFixed(4)} SOL`,
-      ...(r.peakPnlSol !== undefined
-        ? [
-            `   Peak: ${peakPnlSign}${r.peakPnlSol.toFixed(4)} SOL (${peakPnlPctSign}${(r.peakPnlPercent ?? 0).toFixed(2)}%)`,
-          ]
-        : []),
-      ...(r.triggerType ? [`   Trigger: ${r.triggerType}`] : []),
-      ...(estimatedManual ? ["   Source: Manual close (cached estimate)"] : []),
-      `   ${date}`,
+      `<b>${pair}</b> · ${r.accounting === "estimate" ? "≈ " : ""}${sol(value)}`,
+      `${escapeHtml(r.triggerType ?? r.closeAttribution ?? "UNKNOWN")} · ${witaTime(Date.parse(r.timestamp))}${tx}`,
+      "",
     );
   }
-
-  if (totalCount === 0) {
-    lines.push("No exit history yet.");
-  }
-
   return lines;
 }
 
 export async function handleRecapCommand(chatId: number): Promise<void> {
   if (!isAuthorized(chatId)) return;
 
-  const history = getExitHistory();
+  const history = realExits(getExitHistory());
   const totalPages = Math.ceil(history.length / ITEMS_PER_PAGE) || 1;
   const page = 0;
 
@@ -788,7 +725,7 @@ export async function handleRecapCommand(chatId: number): Promise<void> {
   await sendTelegramMessage(lines.join("\n"), String(chatId), keyboard);
 }
 
-export { pendingInput, isAuthorized };
+export { pendingInput, isAuthorized, hasPreviewInput };
 
 function updateEnvFile(envKey: string, newValue: string): void {
   const envPath = path.join(process.cwd(), ".env");

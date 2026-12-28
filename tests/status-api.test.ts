@@ -25,14 +25,14 @@ const input = { config, tracked: [] as TrackedPosition[], history: [] as ExitRec
 const record = (overrides: Partial<ExitRecord> = {}): ExitRecord => ({
   timestamp: "2026-11-12T00:20:00.000Z", exitSource: "BOT", triggerType: "RSI_BB",
   positionAddress: "position-1", poolAddress: "pool-1", tokenXSymbol: "SOL", tokenYSymbol: "USDC",
-  receivedX: "1", receivedY: "2", pnlPercent: 5, pnlSol: 0.1,
+  receivedX: "1", receivedY: "2", pnlPercent: 5, pnlSol: 0.1, accounting: "reconciled",
   totalFeeEarnedSol: 0.01, depositValueSol: 2, dryRun: false,
   swapSuccess: true, swapReason: null, txSig: "confirmed-test-signature", ...overrides,
 });
 
 test("snapshot excludes dry runs, de-duplicates, sorts, and never exposes secrets", () => {
   const history = [record(), record(), record({ positionAddress: "sim", dryRun: true }),
-    record({ positionAddress: "loss", timestamp: "2026-11-12T00:25:00.000Z", pnlSol: -0.04, triggerType: "HARD_STOP_LOSS" })];
+    record({ positionAddress: "loss", txSig: "loss-confirmed-signature", timestamp: "2026-11-12T00:25:00.000Z", pnlSol: -0.04, triggerType: "HARD_STOP_LOSS" })];
   const s = buildExitBotSnapshot({ ...input, history });
   assert.equal(s.status, "ok");
   assert.equal(s.metrics.closedToday, 2);
@@ -40,7 +40,7 @@ test("snapshot excludes dry runs, de-duplicates, sorts, and never exposes secret
   assert.equal(s.metrics.closedLossToday, 1);
   assert.equal(s.metrics.realizedPnlTodayUsd, 9);
   assert.equal(s.metrics.recentExecutions[0].reason, "stop_loss");
-  assert.equal(s.metrics.recentExecutions[0].txSig, "confirmed-test-signature");
+  assert.equal(s.metrics.recentExecutions[0].txSig, "loss-confirmed-signature");
   assert.equal(s.metrics.rules.takeProfitPct, 0);
   assert.equal(s.metrics.rules.outOfRangeExitEnabled, false);
   assert.equal(s.events.length, 0, "don't duplicate Dorm-derived close events");

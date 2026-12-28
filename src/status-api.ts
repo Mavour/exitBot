@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, Server } from "node:http";
-import type { ExitRecord } from "./exit-history";
+import { ExitRecord, realExits, realizedPnl } from "./exit-history";
+import { freshPnl, pnlMaxAgeMs } from "./pnl-freshness";
 import type { TrackedPosition } from "./tracked-state";
 import type { MonitorHealth } from "./api-health";
 import type { SolUsdPrice } from "./status-price";
@@ -98,21 +99,13 @@ export function buildExitBotSnapshot(input: {
     Number.isFinite(Date.parse(input.price.updatedAt)) &&
     now - Date.parse(input.price.updatedAt) >= 0 && now - Date.parse(input.price.updatedAt) <= 120_000 ? input.price : null;
   const usd = (sol: number | null) => sol === null ? null : sol === 0 ? 0 : price ? Math.round(sol * price.price * 100) / 100 : null;
-  const seen = new Set<string>();
-  const records = input.history.filter((r) => {
-    const at = Date.parse(r.timestamp);
-    const id = `${r.positionAddress}:${r.timestamp}`;
-    if (r.dryRun || !Number.isFinite(at) || at > now || seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  }).sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
-  const knownPnl = (r: ExitRecord) => r.estimated || r.exitSource === "MANUAL" ||
-    r.closeAttribution === "MANUAL_EXTERNAL" ? null : finite(r.pnlSol);
+  const records = realExits(input.history, now);
+  const knownPnl = realizedPnl;
   const daily = records.filter((r) => day(new Date(r.timestamp)) === today);
   const dailyPnl = daily.map(knownPnl);
   const pnlSol = dailyPnl.some((p) => p === null) ? null : dailyPnl.reduce<number>((sum, p) => sum + (p ?? 0), 0);
   const recentExecutions = records.slice(0, 10).map((r) => ({
-    id: `exit-${r.positionAddress}-${r.timestamp}`,
+    id: r.closeId ? `exit-${r.closeId}` : `exit-${r.positionAddress}-${r.timestamp}`,
     ts: r.timestamp,
     pair: `${r.tokenXSymbol}/${r.tokenYSymbol}`,
     reason: reason(r),
@@ -120,7 +113,7 @@ export function buildExitBotSnapshot(input: {
     triggerType: r.triggerType || (r.exitSource === "MANUAL" ? "MANUAL" : "UNKNOWN"),
     pnlSol: knownPnl(r),
     pnlUsd: usd(knownPnl(r)),
-    pnlEstimated: true,
+    pnlEstimated: r.accounting !== "reconciled",
     txSig: r.txSig || "",
     closeAttribution: r.closeAttribution || null,
   }));
@@ -131,7 +124,7 @@ export function buildExitBotSnapshot(input: {
     alert("usd-estimated", "info", "PnL USD adalah estimasi ekuivalen SOL pada kurs saat ini");
   }
   const active = tracked.filter((p) => p.state !== "EXITED");
-  if (active.some((p) => p.position.pnl === null)) {
+  if (active.some((p) => !freshPnl(p.position.pnl, now, pnlMaxAgeMs(config.pollIntervalMs)))) {
     if (status === "ok") status = "warn";
     alert("pnl-unavailable", "warn", "Sebagian posisi belum memiliki data PnL");
   }
@@ -185,8 +178,8 @@ export function buildExitBotSnapshot(input: {
         pair: `${p.position.tokenXSymbol}/${p.position.tokenYSymbol}`,
         state: p.state,
         inRange: p.position.isInRange,
-        pnlSol: p.position.pnl ? finite(p.position.pnl.pnlSol) : null,
-        pnlPercent: p.position.pnl ? finite(p.position.pnl.pnlPercent) : null,
+        pnlSol: p.position.pnl && freshPnl(p.position.pnl, now, pnlMaxAgeMs(config.pollIntervalMs)) ? finite(p.position.pnl.pnlSol) : null,
+        pnlPercent: p.position.pnl && freshPnl(p.position.pnl, now, pnlMaxAgeMs(config.pollIntervalMs)) ? finite(p.position.pnl.pnlPercent) : null,
       })),
       monitor: { ...health },
     },
