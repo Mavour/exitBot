@@ -14,6 +14,9 @@ import { pendingExits, updatePending } from "./close-journal";
 import { freshPnl, pnlMaxAgeMs } from "./pnl-freshness";
 import { escapeHtml } from "./telegram-format";
 import { getReposition, repositionPlan, saveReposition } from "./reposition-preview";
+import { snapshotEstimate } from "./pnl-evidence";
+import { closeRate } from "./lp-report";
+import { solUsdPrices } from "./status-price";
 import { sendProfitReceipt } from "./lp-images";
 import { log, logError } from "./logger";
 import { withRpcFallback } from "./rpc-manager";
@@ -102,7 +105,11 @@ async function saveManualCloseRecord(snapshot: ManualCloseSnapshot): Promise<voi
       if (!tx || !accountClosedIn(tx, snapshot.positionAddress)) continue;
       record.txSig = signature.signature;
       record.networkFeeSol = tx.meta!.fee / 1e9;
-      if (tx.blockTime) record.timestamp = new Date(tx.blockTime * 1000).toISOString();
+      if (tx.blockTime) {
+        record.timestamp = new Date(tx.blockTime * 1000).toISOString();
+        record.pnlEstimate = snapshotEstimate(snapshot, record.timestamp);
+        record.solUsdAtClose = closeRate(record, solUsdPrices.get()) ?? undefined;
+      }
       break;
     }
   } catch (err) { logError("Manual close transaction lookup unavailable", err); }
@@ -129,6 +136,9 @@ async function processPendingExits(onlyAddress?: string): Promise<Set<string>> {
     blocked.add(address);
     try {
       const record = await resumeExit(exit, wallet);
+      if (record.closeAttribution === "BOT_CONFIRMED" && record.closeTimeOnChain) {
+        record.solUsdAtClose ??= closeRate(record, solUsdPrices.get()) ?? undefined;
+      }
       const saved = saveExitRecord(record);
       updatePending(exit, true);
       const tracked = getTrackedPositions().find(t => t.position.positionPubkey.toBase58() === address);

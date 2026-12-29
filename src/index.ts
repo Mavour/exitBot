@@ -10,13 +10,12 @@ import { log, logError } from "./logger";
 import { getTrackedPositions } from "./tracked-state";
 import { getExitHistory } from "./exit-history";
 import { getMonitorHealth } from "./api-health";
-import { createSolUsdPriceFeed } from "./status-price";
+import { solUsdPrices as prices } from "./status-price";
 import { buildExitBotSnapshot, readStatusApiOptions, startStatusApi } from "./status-api";
 
 async function startDashboardApi(): Promise<void> {
   const options = readStatusApiOptions();
   if (!options.enabled) return;
-  const prices = createSolUsdPriceFeed();
   try {
     const server = await startStatusApi(options, () => buildExitBotSnapshot({
       config: CONFIG,
@@ -26,14 +25,12 @@ async function startDashboardApi(): Promise<void> {
       price: prices.get(),
       dayTimeZone: options.dayTimeZone,
     }));
-    prices.start();
     server.on("error", (err) => logError("Status API server error", err));
-    const stop = () => { prices.stop(); server.close(); };
+    const stop = () => server.close();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
     log("INFO", "Read-only status API listening", { host: options.host, port: options.port });
   } catch (err) {
-    prices.stop();
     logError("Status API failed to start; bot monitor continues", err);
   }
 }
@@ -62,6 +59,9 @@ async function main(): Promise<void> {
     bbStdDev: CONFIG.bbStdDev,
   });
 
+  prices.start();
+  process.once("SIGINT", prices.stop);
+  process.once("SIGTERM", prices.stop);
   await startDashboardApi();
   initTelegram();
   await setupBotCommands();

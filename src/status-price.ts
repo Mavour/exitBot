@@ -56,7 +56,9 @@ export function createSolUsdPriceFeed(
   return {
     refresh,
     get(): SolUsdPrice | null {
-      if (!value || now() - Date.parse(value.updatedAt) > 120_000) return null;
+      if (!value) return null;
+      const age = now() - Date.parse(value.updatedAt);
+      if (age < 0 || age > 120_000) return null;
       return { ...value };
     },
     start(): void {
@@ -72,3 +74,5 @@ export function createSolUsdPriceFeed(
     },
   };
 }
+
+export const solUsdPrices = createSolUsdPriceFeed((input, init) => fetch(input, init));

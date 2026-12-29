@@ -1,4 +1,5 @@
 import { ExitRecord } from "./exit-record";
+import { pnlEvidence } from "./pnl-evidence";
 import { log } from "./logger";
 import { readState, stateFile, writeState } from "./state-file";
 export type { ExitRecord } from "./exit-record";
@@ -15,19 +16,38 @@ export function closeIds(r: ExitRecord): string[] {
   ];
 }
 
-const accountingRank = (r: ExitRecord) =>
-  r.accounting === "reconciled" ? 3 : r.accounting === "estimate" ? 2 : r.accounting === "unknown" ? 1 : 0;
+const accountingRank = (r: ExitRecord) => {
+  const evidence = pnlEvidence(r);
+  if (evidence) return evidence.estimated ? (r.accounting === "estimate" ? 3 : 2) : 4;
+  return r.accounting === "unknown" ? 1 : 0;
+};
 
 export function realExits(history: ExitRecord[], now = Date.now()): ExitRecord[] {
-  const seen = new Set<string>();
-  return history.filter(r => !r.dryRun && Number.isFinite(Date.parse(r.timestamp)) && Date.parse(r.timestamp) <= now)
-    .sort((a, b) => accountingRank(b) - accountingRank(a) || Date.parse(b.timestamp) - Date.parse(a.timestamp))
-    .filter(r => {
-      const ids = closeIds(r);
-      const duplicate = ids.some(id => seen.has(id));
-      ids.forEach(id => seen.add(id));
-      return !duplicate;
-    }).sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  const groups = new Map<string, string>();
+  function root(id: string): string {
+    const parent = groups.get(id);
+    if (!parent) return id;
+    const result = root(parent);
+    groups.set(id, result);
+    return result;
+  }
+  const rows = history.filter(r => !r.dryRun && Number.isFinite(Date.parse(r.timestamp)) && Date.parse(r.timestamp) <= now);
+  for (const r of rows) {
+    const [head, ...ids] = closeIds(r);
+    for (const id of ids) {
+      const other = root(id);
+      const first = root(head);
+      if (other !== first) groups.set(other, first);
+    }
+  }
+  const best = new Map<string, ExitRecord>();
+  for (const r of rows) {
+    const key = root(closeIds(r)[0]);
+    const previous = best.get(key);
+    if (!previous || accountingRank(r) > accountingRank(previous) ||
+        accountingRank(r) === accountingRank(previous) && Date.parse(r.timestamp) > Date.parse(previous.timestamp)) best.set(key, r);
+  }
+  return [...best.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
 }
 
 export function realizedPnl(record: ExitRecord): number | null {

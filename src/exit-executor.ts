@@ -232,6 +232,7 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
   record.rentNetSol = rent === null ? null : rent / LAMPORTS_PER_SOL;
   const fee = exitNativeFees(transactions.map(row => row.tx), record.positionAddress, exit.mints, exit.reserves, exit.accounts);
   record.totalFeeEarnedSol = fee === null ? null : fee / LAMPORTS_PER_SOL;
+  record.closeTimeOnChain = !!close.tx.blockTime;
   record.timestamp = close.tx.blockTime ? new Date(close.tx.blockTime * 1000).toISOString() : record.timestamp;
   const proceeds = exit.mints.map((mint, i) => mint === SOL_MINT
     ? null

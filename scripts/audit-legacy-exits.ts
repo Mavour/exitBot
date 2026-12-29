@@ -1,4 +1,4 @@
-import { constants, copyFileSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "dotenv";
 import DLMM from "@meteora-ag/dlmm";
@@ -9,17 +9,20 @@ import { positionRentRefund } from "../src/exit-accounting";
 import { formatUnits, SOL_MINT } from "../src/exit-proceeds";
 import { reconcileSolCashflows } from "./legacy-cashflows";
 import type { ExitRecord } from "../src/exit-record";
-import { realExits, saveExitRecord } from "../src/exit-history";
+import { realExits } from "../src/exit-history";
 import { witaDay } from "../src/lp-report";
+import { replaceHistory } from "./replace-history";
 
 const [production, month, walletAddress, selection = "12", target, ...flags] = process.argv.slice(2);
 const single = selection === "--position";
-const apply = flags.length === 1 && flags[0] === "--apply";
-const limit = single ? 1 : Number(selection);
+const backfill = selection === "--backfill";
+const apply = single ? flags.length === 1 && flags[0] === "--apply" : backfill && target === "--apply";
+const limit = single ? 1 : backfill ? Infinity : Number(selection);
 if (!production || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month ?? "") || !walletAddress ||
-    !Number.isInteger(limit) || limit < 1 || limit > 250 ||
-    (single ? !target || (flags.length > 0 && !apply) : target !== undefined)) {
-  console.error("Usage: node --import tsx scripts/audit-legacy-exits.ts <production-dir> <YYYY-MM> <wallet-public-key> [positions: 1-250 | --position <address> [--apply]]");
+    (!backfill && (!Number.isInteger(limit) || limit < 1 || limit > 250)) ||
+    (single ? !target || (flags.length > 0 && !apply)
+      : backfill ? flags.length > 0 || (target !== undefined && !apply) : target !== undefined)) {
+  console.error("Usage: node --import tsx scripts/audit-legacy-exits.ts <production-dir> <YYYY-MM> <wallet-public-key> [positions: 1-250 | --position <address> [--apply] | --backfill [--apply]]");
   process.exit(1);
 }
 const wallet = new PublicKey(walletAddress);
@@ -31,7 +34,10 @@ const conn = new Connection(config.RPC_URL, {
 const historyFile = join(production, "logs", "exit-history.json");
 const originalHistory = readFileSync(historyFile, "utf8");
 const rows = JSON.parse(originalHistory) as ExitRecord[];
-const candidates = realExits(rows).filter(record => !record.accounting &&
+if (!Array.isArray(rows) || rows.some(row => !row || typeof row.positionAddress !== "string" || typeof row.timestamp !== "string")) {
+  throw new Error("History format invalid; history untouched");
+}
+const candidates = realExits(rows).filter(record => record.accounting !== "reconciled" &&
   witaDay(Date.parse(record.timestamp)).startsWith(month + "-") && (!single || record.positionAddress === target));
 const pools = new Map<string, DLMM>();
 
@@ -107,22 +113,14 @@ async function audit(record: ExitRecord) {
   };
 }
 
-function importOne(record: ExitRecord, result: Awaited<ReturnType<typeof audit>>) {
-  if (result.status !== "reconciled_sol" || !("pnlSol" in result)) {
-    throw new Error("Position did not pass on-chain reconciliation; history untouched");
-  }
-  if (rows.some(row => !row.dryRun && row.positionAddress !== record.positionAddress &&
-      (row.txSig === result.signature || row.signatures?.includes(result.signature)))) {
-    throw new Error("Close signature belongs to a different history entry; history untouched");
-  }
-  if (readFileSync(historyFile, "utf8") !== originalHistory) {
-    throw new Error("History changed during reconciliation; history untouched");
-  }
-  const backup = historyFile + ".before-legacy-import-" + new Date().toISOString().replace(/[:.]/g, "-") + ".bak";
-  copyFileSync(historyFile, backup, constants.COPYFILE_EXCL);
-  const saved = saveExitRecord({
+function reconciledRecord(record: ExitRecord, result: Awaited<ReturnType<typeof audit>>, current: ExitRecord[]) {
+  if (result.status !== "reconciled_sol" || !("pnlSol" in result)) return null;
+  if (current.some(row => !row.dryRun && row.positionAddress !== record.positionAddress &&
+      (row.txSig === result.signature || row.signatures?.includes(result.signature)))) return null;
+  return {
     ...record,
     timestamp: result.closedAt,
+    closeTimeOnChain: true,
     txSig: result.signature,
     pnlSol: result.pnlSol,
     pnlPercent: result.pnlPercent,
@@ -131,25 +129,34 @@ function importOne(record: ExitRecord, result: Awaited<ReturnType<typeof audit>>
     networkFeeSol: result.networkFeeSol,
     rentNetSol: result.rentRefundSol,
     totalFeeEarnedSol: result.lpFeeSol,
-    accounting: "reconciled",
+    accounting: "reconciled" as const,
     estimated: false,
     receiptSent: true,
-  }, historyFile);
-  if (!saved) throw new Error("History entry was already reconciled");
-  console.log(JSON.stringify({ imported: record.positionAddress, backup }));
+  };
 }
 
 async function main() {
   if (single && candidates.length !== 1) throw new Error("Expected one unreconciled history entry for that position and month");
   const counts: Record<string, number> = {};
   let closeFound = 0;
+  const next = rows.slice();
+  const imported = [];
   for (const record of candidates.slice(0, limit)) {
     const result = await audit(record).catch(() => ({ status: "rpc_or_metadata_error" } as const));
     counts[result.status] = (counts[result.status] ?? 0) + 1;
     if ("signature" in result) closeFound++;
     console.log(JSON.stringify({ position: record.positionAddress, ...result }));
-    if (apply) importOne(record, result);
+    if (apply) {
+      const improved = reconciledRecord(record, result, next);
+      if (improved) {
+        next[rows.indexOf(record)] = improved;
+        imported.push(record.positionAddress);
+      } else if (single) throw new Error("Position did not pass reconciliation or shares a signature; history untouched");
+    }
     if (!single) await new Promise(resolve => setTimeout(resolve, 350));
+  }
+  if (imported.length) {
+    console.log(JSON.stringify({ imported: single ? imported[0] : imported.length, backup: replaceHistory(historyFile, originalHistory, next) }));
   }
   console.log(JSON.stringify({
     month, totalLegacyCloses: candidates.length, checked: Math.min(candidates.length, limit),

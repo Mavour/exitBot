@@ -1,7 +1,10 @@
 import DLMM, { getPriceOfBinByBinId } from "@meteora-ag/dlmm";
 import { CONFIG } from "./config";
 import { getExitHistory, realExits } from "./exit-history";
-import { exitTotals, monthlyCalendar, pct, reportAmount, reportPnl, shiftMonth, sol, witaDay, witaTime } from "./lp-report";
+import { adaptiveAmount, exitTotals, monthlyCalendar, pct, pnlMoney, reportAmount, reportValue, shiftMonth, sol, witaDay, witaTime } from "./lp-report";
+import type { PnlCurrency } from "./lp-report";
+import { readState, stateFile, writeState } from "./state-file";
+import { solUsdPrices } from "./status-price";
 import { binsPng, calendarPng, dashboardPng } from "./lp-render";
 import { sendLpImage } from "./lp-images";
 import { getTrackedPositionsSnapshot } from "./tracked-state";
@@ -24,6 +27,32 @@ export const managerMenu = () => keyboard(
   [button("Riwayat", "lp_history"), button("Settings", "lp_settings")],
   [button("Alerts", "lp_alerts")],
 );
+const currencyFile = stateFile("calendar-currency");
+export function selectedCurrency(chat: number, choice?: string, file = currencyFile): PnlCurrency {
+  const saved = readState<Record<string, PnlCurrency>>(file, {}, data =>
+    !!data && typeof data === "object" && !Array.isArray(data));
+  if (choice === "SOL" || choice === "USD") {
+    if (saved[chat] !== choice) writeState(file, { ...saved, [chat]: choice });
+    return choice;
+  }
+  return saved[chat] === "USD" ? "USD" : "SOL";
+}
+
+function valuationNotes(
+  totals: ReturnType<typeof exitTotals> & { requested: PnlCurrency; solKnown: number },
+  quote: ReturnType<typeof solUsdPrices.get>
+): string[] {
+  if (totals.requested !== "USD") return [];
+  if (totals.currency === "SOL" && totals.solKnown) return ["Kurs USD tidak tersedia; nilai SOL ditampilkan."];
+  return [
+    ...(totals.bases.includes("close_usd") ? ["USD historis dari valuasi close yang tersimpan."] : []),
+    ...(totals.bases.includes("close_rate") ? ["≈ Konversi dengan kurs SOL/USD saat close."] : []),
+    ...(totals.bases.includes("current_rate") && quote
+      ? ["≈ Kurs saat ini " + pnlMoney(quote.price, "USD", false) + "/SOL · " + witaTime(Date.parse(quote.updatedAt))] : []),
+    ...(totals.solKnown > totals.known ? [totals.solKnown - totals.known + " close punya P&L SOL, kurs USD belum tersedia."] : []),
+  ];
+}
+
 const pair = (p: ActivePosition) => escapeHtml(p.tokenXSymbol + "/" + p.tokenYSymbol);
 const address = (p: ActivePosition) => p.positionPubkey.toBase58();
 
@@ -90,7 +119,7 @@ function dashboard(positions: ActivePosition[]) {
     metrics: [
       ["Modal", sum("depositValueSol")], ["Nilai LP", sum("currentValueSol")],
       ["Fee LP aktif", sum("totalFeeEarnedSol")], ["Unrealized P/L", sum("pnlSol")],
-      ["Realized P/L", reportAmount(totals)], ["Win rate", pct(totals.winRate)],
+      [totals.estimated || totals.unknown ? "P&L histori" : "Realized P/L", reportAmount(totals)], ["Win rate", pct(totals.winRate)],
     ] as [string, string][],
     positions: positions.map(p => ({ pair: p.tokenXSymbol + "/" + p.tokenYSymbol, time: duration(p.openedAtMs) })),
     note: totals.wins + " profit · " + totals.losses + " loss · " + totals.unknown + " P/L N/A",
@@ -99,7 +128,7 @@ function dashboard(positions: ActivePosition[]) {
 }
 
 export async function handleLpMenu(chat: number, data: string, send: Send, messageId?: number): Promise<void> {
-  const [view, argument, setting] = data.split(":");
+  const [view, argument, setting, currencyChoice] = data.split(":");
   const arg = view === "lp_cal" && !argument ? WITA_MONTH() : argument;
   const positions = getTrackedPositionsSnapshot();
   if (view === "lp_menu") return send("<b>ExitBot · LP Manager</b>", managerMenu());
@@ -136,41 +165,66 @@ export async function handleLpMenu(chat: number, data: string, send: Send, messa
       keyboard(...rows, ...(nav.length ? [nav] : []), [home]));
   }
 
-  if (view === "lp_cal" && /^20\d{2}-(0[1-9]|1[0-2])$/.test(arg ?? "")) {
-    const calendar = monthlyCalendar(arg, getExitHistory());
-    const activeDays = calendar.days.filter(d => d.items.length);
-    const page = /^\d$/.test(setting ?? "") ? Number(setting) : 0;
-    const days = activeDays.slice(page * 8, page * 8 + 8);
-    const detail = days.map(day => button(day.date.slice(-2), "lp_day:" + day.date));
-    const navigation = [button("‹ " + shiftMonth(arg, -1), "lp_cal:e:" + shiftMonth(arg, -1)),
-      button(shiftMonth(arg, 1) + " ›", "lp_cal:e:" + shiftMonth(arg, 1))];
-    const more = [ ...(page ? [button("‹ Tanggal", `lp_cal:e:${arg}:${page - 1}`)] : []),
-      ...(activeDays.length > (page + 1) * 8 ? [button("Tanggal ›", `lp_cal:e:${arg}:${page + 1}`)] : []) ];
-    const caption = `Kalender ${arg} · WITA\nBest ${calendar.best ? reportAmount(calendar.best) : "N/A"} · Worst ${calendar.worst ? reportAmount(calendar.worst) : "N/A"}\n${calendar.unknown} close P/L N/A · ${calendar.estimated} estimasi${calendar.known && calendar.unknown ? "\n* Subtotal tanggal; data tersedia untuk " + calendar.known + " close" : ""}\nm = 0,001 SOL`;
-    await sendLpImage(calendarPng(arg, calendar), "exitbot-calendar.png", caption,
-      keyboard(navigation, ...(detail.length ? [detail.slice(0, 4), ...(detail.length > 4 ? [detail.slice(4)] : [])] : []),
-        ...(more.length ? [more] : []), [home]), messageId);
-    return;
-  }
-  if (view === "lp_day" && /^20\d{2}-\d{2}-\d{2}$/.test(arg ?? "")) {
-    const day = monthlyCalendar(arg.slice(0, 7), getExitHistory()).days.find(d => d.date === arg);
-    if (!day) return;
+  const isCalendar = view === "lp_cal" && /^20\d{2}-(0[1-9]|1[0-2])$/.test(arg ?? "");
+  const isDay = view === "lp_day" && /^20\d{2}-(0[1-9]|1[0-2])-\d{2}$/.test(arg ?? "");
+  if (isCalendar || isDay) {
+    const month = arg.slice(0, 7);
+    const currency = selectedCurrency(chat, currencyChoice);
+    if (currency === "USD" && !solUsdPrices.get()) await solUsdPrices.refresh();
+    const quote = currency === "USD" ? solUsdPrices.get() : null;
+    const calendar = monthlyCalendar(month, getExitHistory(), currency, quote);
     const page = /^\d{1,3}$/.test(setting ?? "") ? Number(setting) : 0;
+    const menu = ["SOL", "USD"].map(unit => button(
+      (unit === currency ? "✓ " : "") + unit, view + ":e:" + arg + ":" + page + ":" + unit,
+    ));
+    if (isCalendar) {
+      const activeDays = calendar.days.filter(day => day.items.length);
+      const detail = activeDays.slice(page * 8, page * 8 + 8).map(day => button(day.date.slice(-2), "lp_day:" + day.date));
+      const nav = [button("‹ " + shiftMonth(month, -1), "lp_cal:e:" + shiftMonth(month, -1)),
+        button(shiftMonth(month, 1) + " ›", "lp_cal:e:" + shiftMonth(month, 1))];
+      const more = [
+        ...(page ? [button("‹ Tanggal", "lp_cal:e:" + arg + ":" + (page - 1))] : []),
+        ...(activeDays.length > (page + 1) * 8 ? [button("Tanggal ›", "lp_cal:e:" + arg + ":" + (page + 1))] : []),
+      ];
+      const rankAmount = (day: typeof calendar.worst) => day
+        ? reportAmount({ ...day, estimated: day.estimated || calendar.estimated, unknown: day.unknown || calendar.unknown })
+        : "N/A";
+      const caption = [
+        "Kalender " + month + " · WITA · " + calendar.currency,
+        "Best " + rankAmount(calendar.best) + " · Worst " + rankAmount(calendar.worst),
+        calendar.known + "/" + (calendar.known + calendar.unknown) + " close punya P&L · " + calendar.estimated + " estimasi",
+        ...(calendar.unknown && calendar.known ? ["* Subtotal; win rate dan best/worst memakai data yang ada."] : []),
+        ...(calendar.currency === "SOL" || calendar.days.some(day => day.fallback) ? ["m = 0,001 SOL"] : []),
+        ...valuationNotes(calendar, quote),
+      ].join("\n");
+      await sendLpImage(calendarPng(month, calendar), "exitbot-calendar.png", caption,
+        keyboard(menu, nav, ...(detail.length ? [detail.slice(0, 4), ...(detail.length > 4 ? [detail.slice(4)] : [])] : []),
+          ...(more.length ? [more] : []), [home]), messageId);
+      return;
+    }
+    const day = calendar.days.find(d => d.date === arg);
+    if (!day) return;
     const nav = [];
-    if (page > 0) nav.push(button("‹ Prev", `lp_day:${arg}:${page - 1}`));
-    if (day.items.length > (page + 1) * 12) nav.push(button("Next ›", `lp_day:${arg}:${page + 1}`));
+    if (page > 0) nav.push(button("‹ Prev", "lp_day:e:" + arg + ":" + (page - 1)));
+    if (day.items.length > (page + 1) * 12) nav.push(button("Next ›", "lp_day:e:" + arg + ":" + (page + 1)));
+    const total = day.fallback ?? day;
     return send([
-      `<b>${arg} · WITA</b>`,
-      day.known && day.unknown ? `Subtotal ${sol(day.total, 9)} · ${day.unknown} close P/L N/A` : reportAmount(day),
+      "<b>" + arg + " · WITA</b>",
+      (total.unknown && total.known ? "Subtotal " : "P&L ") + reportAmount(total) +
+        " · " + total.known + "/" + day.items.length + " close berangka",
       ...day.items.slice(page * 12, (page + 1) * 12).map(r => {
-        const pnl = reportPnl(r);
+        const usd = reportValue(r, currency, quote);
+        const pnl = usd ?? reportValue(r);
+        const unit = usd ? currency : "SOL";
         const tx = r.txSig && /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(r.txSig)
           ? ' · <a href="https://solscan.io/tx/' + r.txSig + '">Tx</a>' : "";
+        const amount = pnl && unit === "SOL" && Math.abs(pnl.value) < 1 && pnl.value !== 0
+          ? adaptiveAmount(pnl.value, 9, true) + " SOL" : pnlMoney(pnl?.value ?? null, unit);
         return escapeHtml((r.tokenXSymbol + "/" + r.tokenYSymbol).slice(0, 36)) +
-          " · " + (r.accounting === "estimate" ? "≈ " : "") + (pnl != null && pnl > 0 ? "+" : "") +
-          sol(pnl, 9) + " · " + witaTime(Date.parse(r.timestamp)) + tx;
+          " · " + (pnl?.estimated ? "≈ " : "") + amount + " · " + witaTime(Date.parse(r.timestamp)) + tx;
       }),
-    ].join("\n"), keyboard(...(nav.length ? [nav] : []), [button("‹ Kalender", "lp_cal:" + arg.slice(0, 7)), home]));
+      ...valuationNotes({ ...day, requested: currency, solKnown: exitTotals(day.items).known }, quote),
+    ].join("\n"), keyboard(menu, ...(nav.length ? [nav] : []), [button("‹ Kalender", "lp_cal:" + month), home]));
   }
 
   const pos = positions.find(p => address(p) === arg);

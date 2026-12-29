@@ -1,5 +1,6 @@
 export interface ExitRecord {
   timestamp: string;
+  closeTimeOnChain?: boolean;
   closeId?: string;
   signatures?: string[];
   exitSource?: "BOT" | "MANUAL";
@@ -13,6 +14,9 @@ export interface ExitRecord {
   receivedY: string;
   pnlPercent: number | null;
   pnlSol: number | null;
+  pnlEstimate?: { sol: number; source: "legacy_history" | "pre_close_snapshot"; at?: string };
+  pnlUsdAtClose?: number;
+  solUsdAtClose?: { price: number; updatedAt: string; source?: string };
   peakPnlSol?: number;
   peakPnlPercent?: number;
   peakPnlAt?: string;

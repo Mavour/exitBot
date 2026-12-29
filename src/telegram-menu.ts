@@ -4,7 +4,7 @@ import { wallet } from "./wallet";
 import { connection } from "./wallet";
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { getExitHistory, ExitRecord, realExits } from "./exit-history";
-import { exitTotals, reportAmount, reportPnl, sol, witaTime } from "./lp-report";
+import { exitTotals, reportAmount, reportValue, pnlMoney, witaTime } from "./lp-report";
 import { handleLpMenu, hasPreviewInput, managerMenu, receivePreviewInput } from "./lp-menu";
 import { escapeHtml } from "./telegram-format";
 import path from "path";
@@ -494,11 +494,14 @@ export async function handleCallbackQuery(
     } else if (callbackData === "lp_history") {
       await handleRecapCommand(chatId);
     } else {
-      const edit = callbackData.startsWith("lp_cal:e:");
-      const data = edit ? callbackData.replace("lp_cal:e:", "lp_cal:") : callbackData;
+      const imageEdit = callbackData.startsWith("lp_cal:e:");
+      const dayEdit = callbackData.startsWith("lp_day:e:");
+      const data = imageEdit || dayEdit ? callbackData.replace(":e:", ":") : callbackData;
       try {
-        await handleLpMenu(chatId, data, (text, markup) => sendTelegramMessage(text, String(chatId), markup),
-          edit || data === "lp_drf" || data.startsWith("lp_rf:") ? messageId : undefined);
+        await handleLpMenu(chatId, data, (text, markup) => dayEdit && messageId
+          ? editTelegramMessage(text, String(chatId), messageId, markup)
+          : sendTelegramMessage(text, String(chatId), markup),
+          imageEdit || data === "lp_drf" || data.startsWith("lp_rf:") ? messageId : undefined);
       } catch (err) {
         logError("LP Manager callback failed", err);
         await sendTelegramMessage("Data LP Manager belum tersedia. Coba buka ulang /menu.", String(chatId));
@@ -698,11 +701,11 @@ function formatRecapLines(history: ExitRecord[], page: number): string[] {
   ];
   for (const r of history.slice(page * ITEMS_PER_PAGE, (page + 1) * ITEMS_PER_PAGE)) {
     const pair = escapeHtml((r.tokenXSymbol + "/" + r.tokenYSymbol).slice(0, 42));
-    const value = reportPnl(r);
+    const value = reportValue(r);
     const tx = r.txSig && /^[1-9A-HJ-NP-Za-km-z]{40,90}$/.test(r.txSig)
       ? ` · <a href="https://solscan.io/tx/${r.txSig}">Tx</a>` : "";
     lines.push(
-      `<b>${pair}</b> · ${r.accounting === "estimate" ? "≈ " : ""}${sol(value)}`,
+      `<b>${pair}</b> · ${value?.estimated ? "≈ " : ""}${pnlMoney(value?.value ?? null, "SOL")}`,
       `${escapeHtml(r.triggerType ?? r.closeAttribution ?? "UNKNOWN")} · ${witaTime(Date.parse(r.timestamp))}${tx}`,
       "",
     );

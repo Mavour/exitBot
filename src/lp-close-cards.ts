@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Resvg } from "@resvg/resvg-js";
 import type { ExitRecord } from "./exit-record";
-import { monthlyCalendar, reportPnl } from "./lp-report";
+import { adaptiveAmount, monthlyCalendar, pnlMoney, reportValue } from "./lp-report";
+import type { PnlCurrency } from "./lp-report";
 import { escapeHtml } from "./telegram-format";
 
 const width = 900;
@@ -99,10 +100,11 @@ export function closeCardPng(record: ExitRecord): Buffer {
     record.closeAttribution === "MANUAL_EXTERNAL" && !!record.txSig);
   const closedOnChain = !simulation && (confirmed || record.closeAttribution === "MANUAL_EXTERNAL" ||
     record.closeAttribution === "BOT_UNCONFIRMED_BUT_CLOSED");
-  const pnl = reportPnl(record);
+  const evidence = reportValue({ ...record, dryRun: false });
+  const pnl = evidence?.value ?? null;
   const shown = (value: number | null | undefined, units: string, decimals: number, signed = false) =>
     value != null && Number.isFinite(value) ? amount(value, decimals, signed) + units : "N/A";
-  const approximation = record.accounting === "estimate" && pnl !== null ? "≈ " : "";
+  const approximation = evidence?.estimated ? "≈ " : "";
   const reason = {
     TRAILING_PROFIT: "Trailing profit", HARD_STOP_LOSS: "Hard stop loss",
     RSI_BB: "RSI + Bollinger Bands", RSI_MACD: "RSI + MACD", MANUAL: "Manual close",
@@ -115,7 +117,8 @@ export function closeCardPng(record: ExitRecord): Buffer {
     ["EXIT REASON", record.triggerType || record.exitSource === "MANUAL" ? reason : "N/A", cream],
   ];
   const status = simulation ? "SIMULATION" : confirmed ? "CONFIRMED" : closedOnChain ? "CLOSED ON-CHAIN" : "STATUS UNKNOWN";
-  const roi = pnl === null ? null : record.pnlPercent;
+  const roi = pnl === null ? null : record.pnlEstimate && record.accounting !== "reconciled"
+    ? (record.depositValueSol ? pnl / record.depositValueSol * 100 : null) : record.pnlPercent;
   return frame(1120, simulation ? "CLOSE PREVIEW" : closedOnChain ? "POSITION CLOSED" : "CLOSE STATUS",
     hero(357) + box(50, 152, 8, 43, "#EA4C39") +
     fitted(75, 188, (record.tokenXSymbol + "/" + record.tokenYSymbol).toUpperCase().slice(0, 40), 44, 445) +
@@ -131,11 +134,11 @@ export function closeCardPng(record: ExitRecord): Buffer {
     text(105, 1020, status, 45) + line(583, 1005, 850));
 }
 
-function calendarTotal(value: number | null, approximate: boolean, partial: boolean) {
-  const label = (approximate ? "≈ " : "") + amount(value, 2, true);
+function calendarTotal(value: number | null, currency: PnlCurrency, approximate: boolean, partial: boolean) {
+  const label = (approximate ? "≈ " : "") + adaptiveAmount(value, currency === "USD" ? 2 : 4, true);
   if (value === null) return text(49, 350, label, 86, gray);
   const size = Math.min(99, Math.floor(375 / (label.length * .68)));
-  return `<text x="49" y="350" font-size="${size}" font-family="${font}" font-weight="bold" fill="${partial ? cream : tint(value)}">${escapeHtml(label)}<tspan font-size="${Math.floor(size * .56)}"> SOL</tspan></text>`;
+  return `<text x="49" y="350" font-size="${size}" font-family="${font}" font-weight="bold" fill="${partial ? cream : tint(value)}">${escapeHtml(label)}<tspan dx="8" font-size="${Math.floor(size * .56)}">${currency}</tspan></text>`;
 }
 
 export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCalendar>): Buffer {
@@ -149,29 +152,31 @@ export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCa
     .format(new Date(month + "-01T00:00:00Z")).toUpperCase();
   const sum = calendar.known ? calendar.total : null;
   const partial = calendar.unknown > 0;
-  const approximate = calendar.estimated > 0 && sum !== null;
+  const approximate = (calendar.estimated > 0 || partial) && sum !== null;
   const closes = calendar.known + calendar.unknown;
   const stat = (label: string, value: number | null, y: number) => text(638, y, label, 24) +
-    fitted(638, y + 40, amount(value, 2, true) + (value === null ? "" : " SOL"), 35, 211, tint(value));
+    fitted(638, y + 40, (value !== null && approximate ? "≈ " : "") + pnlMoney(value, calendar.currency),
+      35, 211, partial ? gray : tint(value));
   return frame(footer + 234, "MONTHLY P&L",
     hero(340) + fitted(49, 198, monthName, 45, 475) +
     text(52, 251, partial && sum !== null ? "SUBTOTAL P&L" : "NET P&L", 28) +
-    calendarTotal(sum, approximate, partial) +
+    calendarTotal(sum, calendar.currency, approximate, partial) +
     text(51, 384, "WITA (UTC+8)", 18, gray) +
     ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].map((day, i) =>
       text(x0 + i * column + 54, 436, day, 25, cream, "middle", true)).join("") +
     Array.from({ length: weeks * 7 }, (_, cell) => {
       const day = calendar.days[cell - calendar.offset];
-      const value = day?.known ? day.total : null;
-      const partial = value !== null && !!day?.unknown;
+      const totals = day?.fallback ?? day;
+      const value = totals?.known ? totals.total : null;
+      const partial = value !== null && !!(totals?.unknown || day?.fallback);
       const x = x0 + cell % 7 * column;
       const y = y0 + Math.floor(cell / 7) * row;
       const background = partial || value === null || value === 0 ? "#242323" : value > 0 ? "#193725" : "#492420";
-      const milli = value !== null && Math.abs(value) > 0 && Math.abs(value) < 0.001;
-      const display = !day?.items.length ? "" : (day.estimated && value !== null ? "≈" : "") +
-        (milli ? amount(value * 1000, 2, true) + "m" : amount(value, 2, true));
+      const milli = totals?.currency === "SOL" && value !== null && Math.abs(value) > 0 && Math.abs(value) < 0.001;
+      const display = !day?.items.length ? "" : (totals?.estimated && value !== null ? "≈" : "") +
+        (milli ? adaptiveAmount(value * 1000, 2, true, 5) + "m" : adaptiveAmount(value, 2, true, 5));
       return box(x, y, 109, 71, background, 11) + (day ? text(x + 11, y + 29, day.date.slice(-2).replace(/^0/, ""), 28) +
-        (partial ? text(x + 99, y + 27, "*", 22, gray, "end") : "") +
+        (partial ? text(x + 99, y + 27, day.fallback ? "SOL*" : "*", day.fallback ? 17 : 22, gray, "end") : "") +
         (display ? fitted(x + 99, y + 60, display, 24, 98, partial ? cream : tint(value), "end") : "") : "");
     }).join("") +
     line(51, footer, 850) +
@@ -179,9 +184,10 @@ export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCa
     line(603, footer + 33, 603, footer + 173, "#807363", 1.5) +
     fitted(68, footer + 112, String(closes), 85, 188) +
     text(70, footer + 156, "CLOSED", 27) +
-    fitted(310, footer + 112, partial ? calendar.known + " / " + closes :
-      amount(calendar.winRate, 1) + (calendar.winRate === null ? "" : "%"), 76, 272) +
-    text(310, footer + 156, partial ? "CLOSE WITH P&L" : "WIN RATE", 26) +
+    fitted(310, footer + 101, calendar.winRate === null ? "N/A" :
+      (approximate ? "≈ " : "") + amount(calendar.winRate, 1) + "%", 67, 272) +
+    text(310, footer + 137, "WIN RATE", 26) +
+    text(310, footer + 170, calendar.known + " / " + closes + " WITH P&L", 22, gray) +
     stat("BEST DAY", calendar.best?.total ?? null, footer + 57) +
     stat("WORST DAY", calendar.worst?.total ?? null, footer + 139));
 }

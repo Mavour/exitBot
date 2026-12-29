@@ -1,5 +1,6 @@
 import { ExitRecord } from "./exit-history";
 import type { ActivePosition } from "./position-fetcher";
+import { snapshotEstimate } from "./pnl-evidence";
 import { validPnl } from "./pnl-freshness";
 import { readState, stateFile, writeState } from "./state-file";
 import { log } from "./logger";
@@ -74,8 +75,10 @@ export function saveActivePositionSnapshots(positions: ActivePosition[], target 
 }
 
 export function snapshotToManualExitRecord(snapshot: ManualCloseSnapshot): ExitRecord {
+  const timestamp = new Date().toISOString();
   return {
-    timestamp: new Date().toISOString(),
+    timestamp,
+    pnlEstimate: snapshotEstimate(snapshot, timestamp),
     exitSource: "MANUAL",
     closeAttribution: "MANUAL_EXTERNAL",
     triggerType: "MANUAL",
