@@ -307,10 +307,15 @@ test("samurai cards render without a DEMO badge and use result-state colors", ()
     { ...profit, timestamp: month + "-01T01:00:00Z" },
     { ...profit, positionAddress: "loss", txSig: "sig-loss", timestamp: month + "-02T01:00:00Z", pnlSol: -0.1 },
     { ...profit, positionAddress: "unknown", txSig: "sig-unknown", timestamp: month + "-03T01:00:00Z", accounting: "unknown" },
+    { ...profit, positionAddress: "partial-known", txSig: "sig-partial-known", timestamp: month + "-04T01:00:00Z", pnlSol: .000487311 },
+    { ...profit, positionAddress: "partial-unknown", txSig: "sig-partial-unknown", timestamp: month + "-04T03:00:00Z", accounting: "unknown" },
   ]);
-  const [calendarBadge, profitCell, lossCell, noDataCell] = sample(calendarPng(month, calendar), [[748, 51], [210, 506], [325, 506], [440, 506]]);
+  assert.equal(calendar.days[3].total, .000487311);
+  assert.equal(calendar.days[3].unknown, 1);
+  const [calendarBadge, profitCell, lossCell, noDataCell, partialCell] = sample(calendarPng(month, calendar), [[748, 51], [210, 506], [325, 506], [440, 506], [550, 490]]);
   assert.ok(calendarBadge.every(channel => channel < 55));
   assert.deepEqual(profitCell, [25, 55, 37]);
   assert.deepEqual(lossCell, [73, 36, 32]);
   assert.deepEqual(noDataCell, [36, 35, 35]);
+  assert.deepEqual(partialCell, [36, 35, 35]);
 });

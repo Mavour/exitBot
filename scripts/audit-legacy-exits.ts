@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { constants, copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "dotenv";
 import DLMM from "@meteora-ag/dlmm";
@@ -9,14 +9,17 @@ import { positionRentRefund } from "../src/exit-accounting";
 import { formatUnits, SOL_MINT } from "../src/exit-proceeds";
 import { reconcileSolCashflows } from "./legacy-cashflows";
 import type { ExitRecord } from "../src/exit-record";
-import { realExits } from "../src/exit-history";
+import { realExits, saveExitRecord } from "../src/exit-history";
 import { witaDay } from "../src/lp-report";
 
-const [production, month, walletAddress, maxRows = "12"] = process.argv.slice(2);
-const limit = Number(maxRows);
+const [production, month, walletAddress, selection = "12", target, ...flags] = process.argv.slice(2);
+const single = selection === "--position";
+const apply = flags.length === 1 && flags[0] === "--apply";
+const limit = single ? 1 : Number(selection);
 if (!production || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month ?? "") || !walletAddress ||
-    !Number.isInteger(limit) || limit < 1 || limit > 250) {
-  console.error("Usage: node --import tsx scripts/audit-legacy-exits.ts <production-dir> <YYYY-MM> <wallet-public-key> [positions: 1-250]");
+    !Number.isInteger(limit) || limit < 1 || limit > 250 ||
+    (single ? !target || (flags.length > 0 && !apply) : target !== undefined)) {
+  console.error("Usage: node --import tsx scripts/audit-legacy-exits.ts <production-dir> <YYYY-MM> <wallet-public-key> [positions: 1-250 | --position <address> [--apply]]");
   process.exit(1);
 }
 const wallet = new PublicKey(walletAddress);
@@ -25,9 +28,11 @@ const conn = new Connection(config.RPC_URL, {
   commitment: "finalized",
   fetch: (url, options) => fetch(url, { ...options, signal: AbortSignal.timeout(15_000) }),
 });
-const rows = JSON.parse(readFileSync(join(production, "logs", "exit-history.json"), "utf8")) as ExitRecord[];
+const historyFile = join(production, "logs", "exit-history.json");
+const originalHistory = readFileSync(historyFile, "utf8");
+const rows = JSON.parse(originalHistory) as ExitRecord[];
 const candidates = realExits(rows).filter(record => !record.accounting &&
-  witaDay(Date.parse(record.timestamp)).startsWith(month + "-"));
+  witaDay(Date.parse(record.timestamp)).startsWith(month + "-") && (!single || record.positionAddress === target));
 const pools = new Map<string, DLMM>();
 
 function closesPosition(tx: ParsedTransactionWithMeta, pos: PublicKey): boolean {
@@ -98,15 +103,49 @@ async function audit(record: ExitRecord) {
   };
 }
 
+function importOne(record: ExitRecord, result: Awaited<ReturnType<typeof audit>>) {
+  if (result.status !== "reconciled_sol" || !("pnlSol" in result)) {
+    throw new Error("Position did not pass on-chain reconciliation; history untouched");
+  }
+  if (rows.some(row => !row.dryRun && row.positionAddress !== record.positionAddress &&
+      (row.txSig === result.signature || row.signatures?.includes(result.signature)))) {
+    throw new Error("Close signature belongs to a different history entry; history untouched");
+  }
+  if (readFileSync(historyFile, "utf8") !== originalHistory) {
+    throw new Error("History changed during reconciliation; history untouched");
+  }
+  const backup = historyFile + ".before-legacy-import-" + new Date().toISOString().replace(/[:.]/g, "-") + ".bak";
+  copyFileSync(historyFile, backup, constants.COPYFILE_EXCL);
+  const saved = saveExitRecord({
+    ...record,
+    timestamp: result.closedAt,
+    txSig: result.signature,
+    pnlSol: result.pnlSol,
+    pnlPercent: result.pnlPercent,
+    depositValueSol: result.depositValueSol,
+    exitValueSol: result.exitValueSol,
+    networkFeeSol: result.networkFeeSol,
+    rentNetSol: result.rentRefundSol,
+    totalFeeEarnedSol: result.lpFeeSol,
+    accounting: "reconciled",
+    estimated: false,
+    receiptSent: true,
+  }, historyFile);
+  if (!saved) throw new Error("History entry was already reconciled");
+  console.log(JSON.stringify({ imported: record.positionAddress, backup }));
+}
+
 async function main() {
+  if (single && candidates.length !== 1) throw new Error("Expected one unreconciled history entry for that position and month");
   const counts: Record<string, number> = {};
   let closeFound = 0;
   for (const record of candidates.slice(0, limit)) {
-    const result = await audit(record).catch(() => ({ status: "rpc_or_metadata_error" }));
+    const result = await audit(record).catch(() => ({ status: "rpc_or_metadata_error" } as const));
     counts[result.status] = (counts[result.status] ?? 0) + 1;
     if ("signature" in result) closeFound++;
     console.log(JSON.stringify({ position: record.positionAddress, ...result }));
-    await new Promise(resolve => setTimeout(resolve, 350));
+    if (apply) importOne(record, result);
+    if (!single) await new Promise(resolve => setTimeout(resolve, 350));
   }
   console.log(JSON.stringify({
     month, totalLegacyCloses: candidates.length, checked: Math.min(candidates.length, limit),
@@ -114,4 +153,7 @@ async function main() {
   }, null, 2));
 }
 
-void main();
+void main().catch(err => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});

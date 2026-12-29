@@ -161,13 +161,17 @@ export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCa
       text(x0 + i * column + 54, 436, day, 25, cream, "middle", true)).join("") +
     Array.from({ length: weeks * 7 }, (_, cell) => {
       const day = calendar.days[cell - calendar.offset];
-      const value = day?.known && !day.unknown ? day.total : null;
+      const value = day?.known ? day.total : null;
+      const partial = value !== null && !!day?.unknown;
       const x = x0 + cell % 7 * column;
       const y = y0 + Math.floor(cell / 7) * row;
-      const background = value === null || value === 0 ? "#242323" : value > 0 ? "#193725" : "#492420";
-      const display = !day?.items.length ? "" : (day.estimated && value !== null ? "≈" : "") + amount(value, 2, true);
+      const background = partial || value === null || value === 0 ? "#242323" : value > 0 ? "#193725" : "#492420";
+      const milli = value !== null && Math.abs(value) > 0 && Math.abs(value) < 0.001;
+      const display = !day?.items.length ? "" : (day.estimated && value !== null ? "≈" : "") +
+        (milli ? amount(value * 1000, 2, true) + "m" : amount(value, 2, true));
       return box(x, y, 109, 71, background, 11) + (day ? text(x + 11, y + 29, day.date.slice(-2).replace(/^0/, ""), 28) +
-        (display ? fitted(x + 99, y + 60, display, 24, 98, tint(value), "end") : "") : "");
+        (partial ? text(x + 99, y + 27, "*", 22, gray, "end") : "") +
+        (display ? fitted(x + 99, y + 60, display, 24, 98, partial ? cream : tint(value), "end") : "") : "");
     }).join("") +
     line(51, footer, 850) +
     line(274, footer + 33, 274, footer + 173, "#807363", 1.5) +
