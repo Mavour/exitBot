@@ -47,20 +47,24 @@ async function audit(record: ExitRecord) {
   if (signatures.length >= 25) return { status: "long_position_history" };
   const ok = signatures.filter(entry => entry.err === null);
   if (!ok.length) return { status: "no_successful_position_transaction" };
-  const transactions = await conn.getParsedTransactions(ok.map(entry => entry.signature), {
+  const transactions = await conn.getParsedTransactions(signatures.map(entry => entry.signature), {
     commitment: "finalized", maxSupportedTransactionVersion: 0,
   });
   const index = transactions.findIndex(tx => tx && closesPosition(tx, position));
   if (index < 0) return { status: "close_not_found" };
   const close = transactions[index]!;
-  const base = { signature: ok[index].signature, slot: close.slot };
+  const base = { signature: signatures[index].signature, slot: close.slot };
   if (!close.blockTime || !witaDay(close.blockTime * 1000).startsWith(month + "-")) {
     return { ...base, status: "close_date_unverified" };
   }
   const closedAt = new Date(close.blockTime * 1000).toISOString();
-  if (signatures.length !== ok.length || transactions.some(tx => !tx?.meta) || index !== 0 || ok.length < 2) {
-    return { ...base, closedAt, status: "needs_full_position_cashflows" };
+  if (transactions.some((tx, i) => !tx?.meta || (tx.meta.err === null) !== (signatures[i].err === null))) {
+    return { ...base, closedAt, status: "missing_transaction_metadata" };
   }
+  if (transactions.slice(0, index).some(tx => tx?.meta?.err === null)) {
+    return { ...base, closedAt, status: "activity_after_close" };
+  }
+  if (ok.length < 2) return { ...base, closedAt, status: "funding_transaction_missing" };
   if (!close.transaction.message.accountKeys[0]?.pubkey.equals(wallet)) {
     return { ...base, closedAt, status: "close_fee_payer_mismatch" };
   }
@@ -79,7 +83,7 @@ async function audit(record: ExitRecord) {
   const solIndex = mints.indexOf(SOL_MINT);
   if (solIndex < 0) return { ...base, closedAt, status: "needs_non_sol_valuation" };
   const tokenIndex = 1 - solIndex;
-  const history = (transactions as ParsedTransactionWithMeta[]).slice().reverse();
+  const history = (transactions as ParsedTransactionWithMeta[]).slice(index).reverse();
   const result = reconcileSolCashflows(history, record.positionAddress, walletAddress, mints, reserves, accounts);
   if (result.status === "needs_token_or_swap_reconciliation") {
     return { ...base, closedAt, status: result.status, tokenDirection: result.tokenDirection,

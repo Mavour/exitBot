@@ -30,8 +30,7 @@ export function reconcileSolCashflows(
 
   for (const tx of transactions) {
     const meta = tx.meta;
-    if (!meta || meta.err !== null || !meta.preTokenBalances || !meta.postTokenBalances ||
-        tx.transaction.message.accountKeys[0]?.pubkey.toBase58() !== wallet) return unresolved;
+    if (!meta || tx.transaction.message.accountKeys[0]?.pubkey.toBase58() !== wallet) return unresolved;
     const actions = positionActions(tx, position);
     const direct = tx.transaction.message.instructions.map(ix => ix.programId.toBase58());
     if (!actions.length || direct.filter(program => program === dlmm).length !== actions.length ||
@@ -40,6 +39,14 @@ export function reconcileSolCashflows(
     }
     const positionIndex = tx.transaction.message.accountKeys.findIndex(key => key.pubkey.toBase58() === position);
     if (positionIndex < 0) return unresolved;
+    if (meta.err !== null) {
+      const feeOnly = meta.preBalances.length === meta.postBalances.length &&
+        meta.preBalances.every((pre, i) => pre - meta.postBalances[i] === (i === 0 ? meta.fee : 0));
+      if (!feeOnly) return { status: "failed_transaction_fee_unverified" } as const;
+      networkFee += BigInt(meta.fee);
+      continue;
+    }
+    if (!meta.preTokenBalances || !meta.postTokenBalances) return unresolved;
     if (!initialized) {
       initialized = meta.preBalances[positionIndex] === 0 && meta.postBalances[positionIndex] > 0 &&
         actions.some(action => action.name.startsWith("initialize_position") && action.account("owner") === wallet);

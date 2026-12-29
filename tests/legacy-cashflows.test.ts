@@ -51,6 +51,14 @@ test("legacy SOL audit reconciles partial withdrawal, ATA funding, rent and actu
     status: "reconciled_sol", deposits: 1_000_000_000n, proceeds: 1_120_000_000n,
     closeProceeds: 1_020_000_000n, lpFees: 0n, networkFee: 15_000n, accountFunding: 2_000_000n,
   });
+  const failed = tx(["remove_liquidity"],
+    [947_995_000, 50_000_000, 2_000_000, 0], [947_990_000, 50_000_000, 2_000_000, 0], []);
+  failed.meta!.err = { InstructionError: [0, "Custom"] };
+  assert.equal(audit([opened, failed, partial, closed]).networkFee, 20_000n);
+  failed.meta!.postBalances[2] += 1;
+  assert.deepEqual(audit([opened, failed, partial, closed]), {
+    status: "failed_transaction_fee_unverified",
+  });
   closed.meta!.postBalances[0] -= 10_000;
   assert.deepEqual(audit([opened, partial, closed]), {
     status: "other_cost_or_cashflow_unresolved", unexplainedLamports: "-10000",

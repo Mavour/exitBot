@@ -131,11 +131,11 @@ export function closeCardPng(record: ExitRecord): Buffer {
     text(105, 1020, status, 45) + line(583, 1005, 850));
 }
 
-function calendarTotal(value: number | null, approximate: boolean) {
+function calendarTotal(value: number | null, approximate: boolean, partial: boolean) {
   const label = (approximate ? "≈ " : "") + amount(value, 2, true);
   if (value === null) return text(49, 350, label, 86, gray);
   const size = Math.min(99, Math.floor(375 / (label.length * .68)));
-  return `<text x="49" y="350" font-size="${size}" font-family="${font}" font-weight="bold" fill="${tint(value)}">${escapeHtml(label)}<tspan font-size="${Math.floor(size * .56)}"> SOL</tspan></text>`;
+  return `<text x="49" y="350" font-size="${size}" font-family="${font}" font-weight="bold" fill="${partial ? cream : tint(value)}">${escapeHtml(label)}<tspan font-size="${Math.floor(size * .56)}"> SOL</tspan></text>`;
 }
 
 export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCalendar>): Buffer {
@@ -148,14 +148,15 @@ export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCa
   const monthName = new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" })
     .format(new Date(month + "-01T00:00:00Z")).toUpperCase();
   const sum = calendar.known ? calendar.total : null;
-  const approximate = (calendar.estimated > 0 || calendar.unknown > 0) && sum !== null;
+  const partial = calendar.unknown > 0;
+  const approximate = calendar.estimated > 0 && sum !== null;
   const closes = calendar.known + calendar.unknown;
   const stat = (label: string, value: number | null, y: number) => text(638, y, label, 24) +
     fitted(638, y + 40, amount(value, 2, true) + (value === null ? "" : " SOL"), 35, 211, tint(value));
   return frame(footer + 234, "MONTHLY P&L",
     hero(340) + fitted(49, 198, monthName, 45, 475) +
-    text(52, 251, "NET P&L", 28) +
-    calendarTotal(sum, approximate) +
+    text(52, 251, partial && sum !== null ? "SUBTOTAL P&L" : "NET P&L", 28) +
+    calendarTotal(sum, approximate, partial) +
     text(51, 384, "WITA (UTC+8)", 18, gray) +
     ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].map((day, i) =>
       text(x0 + i * column + 54, 436, day, 25, cream, "middle", true)).join("") +
@@ -178,8 +179,9 @@ export function calendarPng(month: string, calendar: ReturnType<typeof monthlyCa
     line(603, footer + 33, 603, footer + 173, "#807363", 1.5) +
     fitted(68, footer + 112, String(closes), 85, 188) +
     text(70, footer + 156, "CLOSED", 27) +
-    fitted(310, footer + 112, amount(calendar.winRate, 1) + (calendar.winRate === null ? "" : "%"), 76, 272) +
-    text(310, footer + 156, "WIN RATE", 26) +
-    stat("BEST", calendar.best?.total ?? null, footer + 57) +
-    stat("WORST", calendar.worst?.total ?? null, footer + 139));
+    fitted(310, footer + 112, partial ? calendar.known + " / " + closes :
+      amount(calendar.winRate, 1) + (calendar.winRate === null ? "" : "%"), 76, 272) +
+    text(310, footer + 156, partial ? "CLOSE WITH P&L" : "WIN RATE", 26) +
+    stat("BEST DAY", calendar.best?.total ?? null, footer + 57) +
+    stat("WORST DAY", calendar.worst?.total ?? null, footer + 139));
 }

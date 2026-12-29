@@ -146,7 +146,7 @@ export async function handleLpMenu(chat: number, data: string, send: Send, messa
       button(shiftMonth(arg, 1) + " ›", "lp_cal:e:" + shiftMonth(arg, 1))];
     const more = [ ...(page ? [button("‹ Tanggal", `lp_cal:e:${arg}:${page - 1}`)] : []),
       ...(activeDays.length > (page + 1) * 8 ? [button("Tanggal ›", `lp_cal:e:${arg}:${page + 1}`)] : []) ];
-    const caption = `Kalender ${arg} · WITA\nBest ${calendar.best ? reportAmount(calendar.best) : "N/A"} · Worst ${calendar.worst ? reportAmount(calendar.worst) : "N/A"}\n${calendar.unknown} close P/L N/A · ${calendar.estimated} estimasi${calendar.known && calendar.unknown ? "\n* Subtotal tanggal; win rate dari " + calendar.known + " close berangka" : ""}\nm = 0,001 SOL`;
+    const caption = `Kalender ${arg} · WITA\nBest ${calendar.best ? reportAmount(calendar.best) : "N/A"} · Worst ${calendar.worst ? reportAmount(calendar.worst) : "N/A"}\n${calendar.unknown} close P/L N/A · ${calendar.estimated} estimasi${calendar.known && calendar.unknown ? "\n* Subtotal tanggal; data tersedia untuk " + calendar.known + " close" : ""}\nm = 0,001 SOL`;
     await sendLpImage(calendarPng(arg, calendar), "exitbot-calendar.png", caption,
       keyboard(navigation, ...(detail.length ? [detail.slice(0, 4), ...(detail.length > 4 ? [detail.slice(4)] : [])] : []),
         ...(more.length ? [more] : []), [home]), messageId);
@@ -162,8 +162,14 @@ export async function handleLpMenu(chat: number, data: string, send: Send, messa
     return send([
       `<b>${arg} · WITA</b>`,
       day.known && day.unknown ? `Subtotal ${sol(day.total, 9)} · ${day.unknown} close P/L N/A` : reportAmount(day),
-      ...day.items.slice(page * 12, (page + 1) * 12).map(r =>
-        `${escapeHtml((r.tokenXSymbol + "/" + r.tokenYSymbol).slice(0, 36))} · ${r.accounting === "estimate" ? "≈ " : ""}${sol(reportPnl(r), 9)} · ${witaTime(Date.parse(r.timestamp))}`),
+      ...day.items.slice(page * 12, (page + 1) * 12).map(r => {
+        const pnl = reportPnl(r);
+        const tx = r.txSig && /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(r.txSig)
+          ? ' · <a href="https://solscan.io/tx/' + r.txSig + '">Tx</a>' : "";
+        return escapeHtml((r.tokenXSymbol + "/" + r.tokenYSymbol).slice(0, 36)) +
+          " · " + (r.accounting === "estimate" ? "≈ " : "") + (pnl != null && pnl > 0 ? "+" : "") +
+          sol(pnl, 9) + " · " + witaTime(Date.parse(r.timestamp)) + tx;
+      }),
     ].join("\n"), keyboard(...(nav.length ? [nav] : []), [button("‹ Kalender", "lp_cal:" + arg.slice(0, 7)), home]));
   }
 
