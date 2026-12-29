@@ -6,7 +6,7 @@ import { SOL_MINT } from "./exit-proceeds";
 type Tx = ParsedTransactionWithMeta;
 const instructions = new Map(IDL.instructions.map(ix => [Buffer.from(ix.discriminator).toString("hex"), ix]));
 
-function positionActions(tx: Tx, position: string) {
+export function positionActions(tx: Tx, position: string) {
   return tx.transaction.message.instructions.flatMap((ix, index) => {
     if ("parsed" in ix || ix.programId.toBase58() !== LBCLMM_PROGRAM_IDS["mainnet-beta"]) return [];
     const discriminator = Buffer.from(utils.bytes.bs58.decode(ix.data)).subarray(0, 8).toString("hex");
@@ -17,7 +17,7 @@ function positionActions(tx: Tx, position: string) {
   });
 }
 
-function transferAmount(tx: Tx, index: number, from: string, to: string): bigint | null {
+export function transferAmount(tx: Tx, index: number, from: string, to: string): bigint | null {
   const inner = tx.meta?.innerInstructions?.find(set => set.index === index);
   if (!inner) return null;
   let amount = 0n;

@@ -5,8 +5,9 @@ import DLMM from "@meteora-ag/dlmm";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { Connection, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import type { ParsedTransactionWithMeta } from "@solana/web3.js";
-import { exitNativeFees, positionRentRefund, singleSolFunding } from "../src/exit-accounting";
-import { formatUnits, nativeProceeds, SOL_MINT, tokenProceeds } from "../src/exit-proceeds";
+import { positionRentRefund } from "../src/exit-accounting";
+import { formatUnits, SOL_MINT } from "../src/exit-proceeds";
+import { reconcileSolCashflows } from "./legacy-cashflows";
 import type { ExitRecord } from "../src/exit-record";
 import { realExits } from "../src/exit-history";
 import { witaDay } from "../src/lp-report";
@@ -52,10 +53,9 @@ async function audit(record: ExitRecord) {
     return { ...base, status: "close_date_unverified" };
   }
   const closedAt = new Date(close.blockTime * 1000).toISOString();
-  if (signatures.length !== 2 || ok.length !== 2 || transactions.some(tx => !tx?.meta) || index !== 0) {
+  if (signatures.length !== ok.length || transactions.some(tx => !tx?.meta) || index !== 0 || ok.length < 2) {
     return { ...base, closedAt, status: "needs_full_position_cashflows" };
   }
-  const opened = transactions[1]!;
   if (!close.transaction.message.accountKeys[0]?.pubkey.equals(wallet)) {
     return { ...base, closedAt, status: "close_fee_payer_mismatch" };
   }
@@ -74,43 +74,27 @@ async function audit(record: ExitRecord) {
   const solIndex = mints.indexOf(SOL_MINT);
   if (solIndex < 0) return { ...base, closedAt, status: "needs_non_sol_valuation" };
   const tokenIndex = 1 - solIndex;
-  const other = tokenProceeds([{ tx: close, signature: base.signature }], accounts[tokenIndex], walletAddress, mints[tokenIndex]);
-  const native = nativeProceeds(close, reserves[solIndex], accounts[solIndex]);
-  if (!other || native === null) return { ...base, closedAt, status: "incomplete_proceeds_metadata" };
-  if (other.raw > 0n) {
-    return { ...base, closedAt, status: "needs_token_or_swap_reconciliation", tokenMint: mints[tokenIndex],
-      tokenAmount: formatUnits(other.raw, tokens[tokenIndex].mint.decimals) };
+  const history = (transactions as ParsedTransactionWithMeta[]).slice().reverse();
+  const result = reconcileSolCashflows(history, record.positionAddress, walletAddress, mints, reserves, accounts);
+  if (result.status === "needs_token_or_swap_reconciliation") {
+    return { ...base, closedAt, status: result.status, tokenDirection: result.tokenDirection,
+      tokenMint: mints[tokenIndex], tokenAmount: formatUnits(BigInt(result.tokenRaw), tokens[tokenIndex].mint.decimals) };
   }
-  const basis = singleSolFunding(opened, record.positionAddress, walletAddress, mints, reserves, accounts);
-  if (!basis) return { ...base, closedAt, status: "funding_not_proven" };
+  if (result.status !== "reconciled_sol") return { ...base, closedAt, ...result };
 
   const rent = positionRentRefund(close, record.positionAddress, walletAddress);
-  const walletDelta = close.meta!.postBalances[0] - close.meta!.preBalances[0];
-  const preTokens = close.meta!.preTokenBalances ?? [];
-  const postTokens = close.meta!.postTokenBalances ?? [];
-  const hasOtherTokenFlow = [...preTokens, ...postTokens].some(token => token.owner === walletAddress && !mints.includes(token.mint) &&
-    preTokens.find(pre => pre.accountIndex === token.accountIndex)?.uiTokenAmount.amount !==
-    postTokens.find(post => post.accountIndex === token.accountIndex)?.uiTokenAmount.amount);
-  const openingIndex = opened.transaction.message.accountKeys.findIndex(key => key.pubkey.equals(position));
-  const openingCost = opened.meta!.preBalances[0] - opened.meta!.postBalances[0] - opened.meta!.fee -
-    opened.meta!.postBalances[openingIndex];
-  if (hasOtherTokenFlow || openingCost !== basis.lamports || rent === null ||
-      !Number.isSafeInteger(walletDelta) || BigInt(walletDelta + close.meta!.fee - rent) !== native) {
-    return { ...base, closedAt, status: "other_cost_or_cashflow_unresolved" };
-  }
-
-  const networkFee = basis.networkFee + close.meta!.fee;
-  const pnlLamports = native - BigInt(basis.lamports) - BigInt(networkFee);
-  const fees = exitNativeFees([close], record.positionAddress, mints, reserves, accounts);
+  const pnlLamports = result.proceeds - result.deposits - result.networkFee;
   return {
-    ...base, closedAt, status: "reconciled_sol",
-    depositValueSol: basis.lamports / LAMPORTS_PER_SOL,
-    exitValueSol: Number(native) / LAMPORTS_PER_SOL,
-    networkFeeSol: networkFee / LAMPORTS_PER_SOL,
-    rentRefundSol: rent / LAMPORTS_PER_SOL,
-    lpFeeSol: fees === null ? null : fees / LAMPORTS_PER_SOL,
+    ...base, closedAt, status: result.status,
+    depositValueSol: Number(result.deposits) / LAMPORTS_PER_SOL,
+    exitValueSol: Number(result.closeProceeds) / LAMPORTS_PER_SOL,
+    priorProceedsSol: Number(result.proceeds - result.closeProceeds) / LAMPORTS_PER_SOL,
+    networkFeeSol: Number(result.networkFee) / LAMPORTS_PER_SOL,
+    rentRefundSol: rent === null ? null : rent / LAMPORTS_PER_SOL,
+    splAccountFundingSol: Number(result.accountFunding) / LAMPORTS_PER_SOL,
+    lpFeeSol: Number(result.lpFees) / LAMPORTS_PER_SOL,
     pnlSol: Number(pnlLamports) / LAMPORTS_PER_SOL,
-    pnlPercent: Number(pnlLamports) / basis.lamports * 100,
+    pnlPercent: Number(pnlLamports) / Number(result.deposits) * 100,
   };
 }
 
@@ -122,6 +106,7 @@ async function main() {
     counts[result.status] = (counts[result.status] ?? 0) + 1;
     if ("signature" in result) closeFound++;
     console.log(JSON.stringify({ position: record.positionAddress, ...result }));
+    await new Promise(resolve => setTimeout(resolve, 350));
   }
   console.log(JSON.stringify({
     month, totalLegacyCloses: candidates.length, checked: Math.min(candidates.length, limit),
