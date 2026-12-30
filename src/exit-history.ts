@@ -60,8 +60,14 @@ export function saveExitRecord(record: ExitRecord, file = HISTORY_FILE): boolean
   const index = history.findIndex(r => r.dryRun === record.dryRun && closeIds(r).some(id => ids.includes(id)));
   if (index >= 0) {
     const previous = history[index];
-    if (!record.receiptSent && accountingRank(previous) >= accountingRank(record)) return false;
-    history[index] = { ...record, receiptSent: previous.receiptSent || record.receiptSent };
+    const rank = accountingRank(record) - accountingRank(previous);
+    const completed = previous.reconciling && record.reconciling === false;
+    const attributed = previous.reconciling && record.txSig && !previous.txSig;
+    if (rank > 0 || rank === 0 && (completed || attributed)) {
+      history[index] = { ...record, receiptSent: previous.receiptSent || record.receiptSent };
+    } else if (record.receiptSent && !previous.receiptSent) {
+      history[index] = { ...previous, receiptSent: true };
+    } else return false;
   } else history.push(record);
   writeState(file, history, true);
   return true;

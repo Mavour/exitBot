@@ -13,7 +13,11 @@ import { isClosedAccount, PendingExit, pendingExits, signatureState, transaction
 import { checkedBalance, formatUnits, nativeProceeds, parsedInstructions, SOL_MINT, tokenProceeds, TokenProceeds, USDC_MINT } from "./exit-proceeds";
 import type { ExitRecord } from "./exit-history";
 import { freshPnl, pnlMaxAgeMs } from "./pnl-freshness";
-import { exitNativeFees, positionRentRefund, singleSolFunding } from "./exit-accounting";
+import { exitNativeFees, positionRentRefund } from "./exit-accounting";
+import { reconcileSolCashflows } from "./sol-cashflows";
+import { snapshotEstimate } from "./pnl-evidence";
+import { createManualCloseSnapshot } from "./manual-close-cache";
+import { redactSecrets } from "./redact";
 
 export const closeFinality = CONFIG.commitment === "finalized" ? "finalized" : "confirmed";
 
@@ -41,13 +45,17 @@ export async function startExit(position: ActivePosition, wallet: Keypair, recor
   if (await isPositionClosed(record.positionAddress)) return null;
 
   const address = wallet.publicKey;
-  const pool = await withRpcFallback(conn => DLMM.create(conn, position.poolAddress, { cluster: "mainnet-beta" }));
-  const transactions = await pool.removeLiquidity({
-    user: address, position: position.positionPubkey, fromBinId: position.binRange.fromBinId,
-    toBinId: position.binRange.toBinId, bps: new BN(10000), shouldClaimAndClose: true,
+  const { pool, transactions } = await withRpcFallback(async conn => {
+    const pool = await DLMM.create(conn, position.poolAddress, { cluster: "mainnet-beta" });
+    const transactions = await pool.removeLiquidity({
+      user: address, position: position.positionPubkey, fromBinId: position.binRange.fromBinId,
+      toBinId: position.binRange.toBinId, bps: new BN(10000), shouldClaimAndClose: true,
+    });
+    return { pool, transactions };
   });
   if (!transactions.length) throw new Error("Meteora returned no close transactions");
   if (!freshPnl(position.pnl, Date.now(), pnlMaxAgeMs(CONFIG.pollIntervalMs))) throw new Error("P/L expired while preparing close");
+  record.pnlEstimate = snapshotEstimate(createManualCloseSnapshot(position), record.timestamp);
   const step = (tx: Transaction) => {
     const instructions = tx.instructions.some(ix => ix.programId.equals(ComputeBudgetProgram.programId))
       ? tx.instructions
@@ -122,8 +130,10 @@ export async function reconcileSteps(
     step.submitted = { signature, ...hash, bytes: Buffer.from(tx.serialize()).toString("base64") };
     persist(exit);
     await rpc(conn => conn.sendTransaction(tx, { skipPreflight: false, maxRetries: 2 }));
-    const confirmation = await rpc(conn => conn.confirmTransaction({ signature, ...hash }, closeFinality));
-    if (confirmation.value.err !== null) throw new Error(`Close transaction failed: ${signature}`);
+    const status = (await rpc(conn => conn.getSignatureStatus(signature, { searchTransactionHistory: true }))).value;
+    const state = signatureState(status, 0, hash.lastValidBlockHeight, closeFinality);
+    if (state === "failed") throw new Error(`Close transaction failed: ${signature}`);
+    if (state !== "confirmed") throw new Error("Pending confirmation: " + signature);
     step.confirmed = true;
     persist(exit);
   }
@@ -143,7 +153,9 @@ async function verifySwapBalance(exit: PendingExit, index: number, proceeds: Tok
   });
 }
 
-async function swapProceeds(exit: PendingExit, index: number, proceeds: TokenProceeds, wallet: Keypair): Promise<void> {
+async function swapProceeds(
+  exit: PendingExit, index: number, proceeds: TokenProceeds, wallet: Keypair, persist: typeof updatePending,
+): Promise<void> {
   const swap = () => autoSwapAfterExit({
     receivedTokenMint: exit.mints[index], receivedTokenSymbol: exit.symbols[index],
     rawAmount: proceeds.raw, tokenDecimals: exit.decimals[index], wallet, dryRun: false,
@@ -152,32 +164,34 @@ async function swapProceeds(exit: PendingExit, index: number, proceeds: TokenPro
       await verifySwapBalance(exit, index, proceeds);
       exit.swapSignature = signature;
       exit.swapSubmittedAt = Date.now();
-      updatePending(exit);
+      persist(exit);
     },
   });
-  await verifySwapBalance(exit, index, proceeds);
+  const retry = exit.swapRetryAt !== undefined;
+  if (retry && exit.swapSignature) {
+    const signature = exit.swapSignature;
+    const status = (await withRpcFallback(conn => conn.getSignatureStatus(signature, { searchTransactionHistory: true }))).value;
+    if (signatureState(status, 0, 0, "finalized") !== "failed") {
+      delete exit.swapRetryAt;
+      persist(exit);
+      return;
+    }
+    (exit.swapFailures ??= []).push(signature);
+    delete exit.swapSignature;
+  }
+  delete exit.swapRetryAt;
   exit.swapStarted = true;
-  updatePending(exit);
-  let result = await swap();
-  if (!result.success && (result.retryable || result.txSignature)) {
-    await new Promise(resolve => setTimeout(resolve, 30_000));
-    if (result.txSignature) {
-      const failedSignature = result.txSignature;
-      const status = (await withRpcFallback(conn => conn.getSignatureStatus(failedSignature, {
-        searchTransactionHistory: true,
-      }))).value;
-      if (signatureState(status, 0, 0, "finalized") === "failed") {
-        (exit.swapFailures ??= []).push(failedSignature);
-        delete exit.swapSignature;
-        updatePending(exit);
-        result = await swap();
-      }
-    } else result = await swap();
+  persist(exit);
+  await verifySwapBalance(exit, index, proceeds);
+  const result = await swap();
+  if (!retry && !result.success && (result.retryable || result.txSignature)) {
+    exit.swapRetryAt = Date.now() + 30_000;
+    exit.retryAfter = exit.swapRetryAt;
   }
   exit.record.swapSuccess = result.success;
   exit.record.swapReason = result.reason ?? null;
   exit.swapQuote = result.quotedOutRaw;
-  updatePending(exit);
+  persist(exit);
 }
 
 function swapOutput(tx: ParsedTransactionWithMeta, wallet: string): bigint | null {
@@ -199,11 +213,20 @@ function swapOutput(tx: ParsedTransactionWithMeta, wallet: string): bigint | nul
   return sum > 0n ? sum : null;
 }
 
-export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<ExitRecord> {
+export async function resumeExit(
+  exit: PendingExit, wallet: Keypair, onClosed: (record: ExitRecord) => void, persist = updatePending,
+): Promise<ExitRecord> {
   if (exit.wallet !== wallet.publicKey.toBase58()) throw new Error("Pending exit belongs to a different wallet");
   if (exit.complete) return exit.record;
-  await reconcileSteps(exit, wallet);
+  if (!exit.positionClosed) {
+    await reconcileSteps(exit, wallet, persist);
+    if (!await isPositionClosed(exit.record.positionAddress)) throw new Error("Position still open on-chain after close steps");
+    exit.positionClosed = true;
+    persist(exit);
+  }
 
+  const record = exit.record;
+  onClosed(record);
   const signatures = exit.steps.flatMap(s => s.confirmed && s.submitted ? [s.submitted.signature] : []);
   const read = await Promise.all(signatures.map(async signature => ({ signature, tx: await readTransaction(signature) })));
   if (read.some(row => !row.tx?.meta || row.tx.meta.err !== null)) {
@@ -211,11 +234,10 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
   }
   const transactions = read as { signature: string; tx: ParsedTransactionWithMeta }[];
   const close = transactions.find(({ tx }) => accountClosedIn(tx, exit.record.positionAddress));
-  if (!await isPositionClosed(exit.record.positionAddress, close?.tx.slot)) {
+  if (close && !await isPositionClosed(exit.record.positionAddress, close.tx.slot)) {
     throw new Error("Position still open on-chain after close steps");
   }
 
-  const record = exit.record;
   record.signatures = signatures;
   record.txSig = close?.signature;
   if (!close) {
@@ -223,7 +245,7 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
     record.closeAttribution = "MANUAL_EXTERNAL";
     record.swapReason = "Position closed externally after a partial or unsubmitted exit; swap skipped";
     exit.complete = true;
-    updatePending(exit);
+    persist(exit);
     return record;
   }
 
@@ -234,6 +256,7 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
   record.totalFeeEarnedSol = fee === null ? null : fee / LAMPORTS_PER_SOL;
   record.closeTimeOnChain = !!close.tx.blockTime;
   record.timestamp = close.tx.blockTime ? new Date(close.tx.blockTime * 1000).toISOString() : record.timestamp;
+  onClosed(record);
   const proceeds = exit.mints.map((mint, i) => mint === SOL_MINT
     ? null
     : tokenProceeds(transactions, exit.accounts[i], exit.wallet, mint));
@@ -244,14 +267,21 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
   });
   [record.receivedX, record.receivedY] = amounts.map((raw, i) => raw === null ? "N/A" : formatUnits(raw, exit.decimals[i]));
   const swapIndex = exit.mints[0] === SOL_MINT ? 1 : 0;
-  if (!CONFIG.dryRun && !exit.swapStarted && exit.mints[swapIndex] !== USDC_MINT && exit.mints[swapIndex] !== SOL_MINT) {
+  if (exit.swapRetryAt !== undefined && Date.now() < exit.swapRetryAt) return record;
+  if (!CONFIG.dryRun && (!exit.swapStarted || exit.swapRetryAt !== undefined) &&
+      exit.mints[swapIndex] !== USDC_MINT && exit.mints[swapIndex] !== SOL_MINT) {
     const eligible = proceeds[swapIndex];
+    if (exit.swapRetryAt !== undefined && !eligible?.raw) throw new Error("Waiting for attributable swap proceeds");
     if (!eligible) record.swapReason = "Cannot attribute tokens to this close; swap skipped";
     else if (eligible.raw > 0n) {
-      try { await swapProceeds(exit, swapIndex, eligible, wallet); }
-      catch (err) { record.swapReason = String(err); }
+      try { await swapProceeds(exit, swapIndex, eligible, wallet, persist); }
+      catch (err) {
+        if (exit.swapRetryAt !== undefined) throw err;
+        record.swapReason = redactSecrets(String(err));
+      }
     }
   }
+  if (exit.swapRetryAt !== undefined) return record;
   if (exit.swapStarted && record.swapSuccess === null && !record.swapReason) {
     record.swapReason = "Swap interrupted; automatic retry skipped";
   }
@@ -263,16 +293,15 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
   record.networkFeeSol = networkFee === null ? null : networkFee / LAMPORTS_PER_SOL;
 
   const swapTx = exit.swapSignature ? costs.at(-1) : null;
-  if (exit.swapSignature && !swapTx?.meta && Date.now() - (exit.swapSubmittedAt ?? 0) < 60_000) {
-    throw new Error("Waiting for swap transaction metadata: " + exit.swapSignature);
-  }
-  if (exit.swapSignature && !swapTx?.meta) {
-    record.swapSuccess = null;
-    record.swapReason = "Swap status or actual output unavailable on-chain";
+  if (costs.some(tx => !tx?.meta)) {
+    throw new Error("Waiting for transaction cost or swap metadata");
   }
   if (swapTx?.meta && swapTx.meta.err === null) {
     record.swapSuccess = true;
     record.swapReason = "Swap confirmed on-chain";
+  } else if (swapTx?.meta) {
+    record.swapSuccess = false;
+    record.swapReason = "Swap failed on-chain";
   }
   const output = swapTx ? swapOutput(swapTx, exit.wallet) : null;
   const expected = /^\d+$/.test(exit.swapQuote ?? "") ? BigInt(exit.swapQuote!) : 0n;
@@ -297,11 +326,11 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
   if (amountsExhausted && !extraRewards) {
     const native = amounts.reduce<bigint>((sum, amount, i) => sum + (exit.mints[i] === SOL_MINT ? (amount ?? 0n) : 0n), 0n);
     record.exitValueSol = Number(native + (output ?? 0n)) / LAMPORTS_PER_SOL;
-    const funding = await reconcileFunding(exit, [...signatures, ...failures]).catch(() => null);
+    const funding = await reconcileFunding(exit, [...signatures, ...failures]);
     if (funding && record.networkFeeSol !== null && swapFeeCovered) {
-      record.depositValueSol = funding.lamports / LAMPORTS_PER_SOL;
-      record.networkFeeSol += funding.networkFee / LAMPORTS_PER_SOL;
-      record.pnlSol = record.exitValueSol - record.depositValueSol - record.networkFeeSol;
+      record.depositValueSol = Number(funding.deposits) / LAMPORTS_PER_SOL;
+      record.networkFeeSol += Number(funding.networkFee) / LAMPORTS_PER_SOL;
+      record.pnlSol = record.exitValueSol + Number(funding.proceeds) / LAMPORTS_PER_SOL - record.depositValueSol - record.networkFeeSol;
       record.pnlPercent = record.pnlSol / record.depositValueSol * 100;
       record.accounting = "reconciled";
     } else if (record.depositValueSol && record.networkFeeSol !== null && Number.isFinite(exit.priorCashflowsSol)) {
@@ -312,7 +341,7 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
     }
   }
   exit.complete = true;
-  updatePending(exit);
+  persist(exit);
   return record;
 }
 
@@ -321,9 +350,17 @@ export async function resumeExit(exit: PendingExit, wallet: Keypair): Promise<Ex
 async function reconcileFunding(exit: PendingExit, closeSignatures: string[]) {
   const records = await withRpcFallback(conn => conn.getSignaturesForAddress(
     new PublicKey(exit.record.positionAddress), { limit: 30 }, closeFinality));
-  if (records.length === 30 || closeSignatures.some(signature => !records.some(row => row.signature === signature))) return null;
-  const prior = records.filter(row => !closeSignatures.includes(row.signature));
-  if (prior.length !== 1 || prior[0].err !== null) return null;
-  const transaction = await readTransaction(prior[0].signature);
-  return transaction ? singleSolFunding(transaction, exit.record.positionAddress, exit.wallet, exit.mints, exit.reserves, exit.accounts) : null;
+  if (records.length === 30) return null;
+  if (closeSignatures.some(signature => !records.some(row => row.signature === signature))) {
+    throw new Error("Waiting for position signature history");
+  }
+  const prior = records.filter(row => !closeSignatures.includes(row.signature)).reverse();
+  if (!prior.length) throw new Error("Waiting for position funding history");
+  const transactions = await withRpcFallback(conn => conn.getParsedTransactions(prior.map(row => row.signature), {
+    commitment: closeFinality, maxSupportedTransactionVersion: 0,
+  }));
+  if (transactions.some(tx => !tx?.meta)) throw new Error("Waiting for position funding metadata");
+  const result = reconcileSolCashflows(transactions as ParsedTransactionWithMeta[], exit.record.positionAddress,
+    exit.wallet, exit.mints, exit.reserves, exit.accounts);
+  return result.status === "reconciled_sol" ? result : null;
 }

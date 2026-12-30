@@ -11,7 +11,9 @@ import { pendingExits, signatureState, transactionSignature, updatePending } fro
 import type { PendingExit } from "../src/close-journal";
 import { realExits, realizedPnl, saveExitRecord } from "../src/exit-history";
 import type { ExitRecord } from "../src/exit-history";
-import { createManualCloseSnapshot, saveActivePositionSnapshots } from "../src/manual-close-cache";
+import { createManualCloseSnapshot, saveActivePositionSnapshots, trailingPeak } from "../src/manual-close-cache";
+import { ExitLocks } from "../src/exit-locks";
+import { redactSecrets } from "../src/redact";
 import { freshPnl } from "../src/pnl-freshness";
 import type { ActivePosition } from "../src/position-fetcher";
 import { monthlyCalendar, shiftMonth, witaDay } from "../src/lp-report";
@@ -19,6 +21,8 @@ import { binsPng, calendarPng, dashboardPng, receiptPng } from "../src/lp-render
 import { parseReposition, repositionPlan } from "../src/reposition-preview";
 
 process.env.RPC_URL = "http://127.0.0.1:8899";
+process.env.RPC_URL_FALLBACK_1 = "http://127.0.0.1:8898/?api-key=test-query-secret";
+process.env.RPC_URL_FALLBACK_2 = "http://127.0.0.1:8897/v2/test-path-secret";
 process.env.WALLET_PRIVATE_KEY = "test-only";
 process.env.DRY_RUN = "false";
 
@@ -31,6 +35,39 @@ function record(overrides: Partial<ExitRecord> = {}): ExitRecord {
     dryRun: false, txSig: "sig-one", swapSuccess: true, swapReason: null, ...overrides,
   };
 }
+
+test("RPC fallback visits every endpoint once and redacts query, path and header credentials", async t => {
+  const { withRpcFallback } = await import("../src/rpc-manager");
+  const warn = t.mock.method(console, "warn", () => {});
+  const ports: string[] = [];
+  await assert.rejects(withRpcFallback(async conn => {
+    ports.push(new URL(conn.rpcEndpoint).port);
+    throw new Error("429 rate limit");
+  }), /429/);
+  assert.deepEqual(ports, ["8899", "8898", "8897"]);
+  assert.equal(warn.mock.callCount(), 2);
+  const output = warn.mock.calls.flatMap(call => call.arguments).join(" ") +
+    redactSecrets(process.env.RPC_URL_FALLBACK_1 + " " + process.env.RPC_URL_FALLBACK_2 +
+      " echoed test-query-secret/test-path-secret x-api-key: test-header-secret");
+  assert.doesNotMatch(output, /test-(query|path|header)-secret/);
+});
+
+test("exit work reserves both wallet and position without blocking the monitor", async () => {
+  const locks = new ExitLocks();
+  let finish!: () => void;
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  const recover = locks.tryRun("first", "wallet", () => wait);
+  assert.ok(recover);
+  assert.equal(locks.tryRun("first", "otherWallet", async () => assert.fail()), null);
+  assert.equal(locks.tryRun("hsl", "wallet", async () => assert.fail()), null);
+  const otherWallet = locks.tryRun("hsl", "otherWallet", async () => {});
+  assert.ok(otherWallet);
+  await otherWallet;
+  finish();
+  await recover;
+  await assert.rejects(locks.tryRun("hsl", "wallet", async () => { throw new Error("RPC down"); })!, /RPC down/);
+  assert.ok(locks.tryRun("hsl", "wallet", async () => {}));
+});
 
 function tokenTx(before: string | null, after: string | null, owner = "wallet", slot = 1) {
   const balance = (amount: string) => ({ accountIndex: 0, owner, mint: "mint", uiTokenAmount: { amount } });
@@ -97,7 +134,6 @@ test("persisted partial close only rebroadcasts the identical signature after re
     decimals: [0, 0], priorCashflowsSol: null, steps: [{ template }, { template }],
   };
   const sends: string[] = [];
-  let confirms = 0;
   let status: { confirmationStatus: "finalized"; err: null } | null = null;
   const mock = {
     getAccountInfo: async () => ({ owner: position, data: Buffer.from([1]) }),
@@ -108,13 +144,12 @@ test("persisted partial close only rebroadcasts the identical signature after re
       sends.push(signature);
       return signature;
     },
-    confirmTransaction: async () => ({ value: { err: confirms++ === 0 ? null : { InstructionError: [0, "Custom"] } } }),
-    getSignatureStatus: async () => ({ value: status }),
+    getSignatureStatus: async () => ({ value: sends.length === 1 ? { confirmationStatus: "confirmed", err: null } : status }),
     getBlockHeight: async () => 100,
   };
   const rpc = <T>(fn: (conn: Connection) => Promise<T>) => fn(mock as unknown as Connection);
   const persist = (state: PendingExit) => updatePending(state, false, file);
-  await assert.rejects(reconcileSteps(exit, wallet, persist, rpc), /transaction failed/i);
+  await assert.rejects(reconcileSteps(exit, wallet, persist, rpc), /pending confirmation/i);
   assert.equal(sends.length, 2);
   const restored = pendingExits(file)[0];
   assert.equal(restored.steps[0].confirmed, true);
@@ -194,6 +229,41 @@ test("null P/L preserves timestamp, provenance, and peak in the on-disk snapshot
   const newer = createManualCloseSnapshot({ ...data, pnl: { ...data.pnl!, observedAtMs: now + 1000, pnlPercent: 1 } }, good);
   assert.equal(newer.peakPnlPercent, 10);
   assert.equal(newer.lastValidAt, new Date(now + 1000).toISOString());
+});
+
+test("trailing peak rebases across restart only when shares corroborate position cashflows", t => {
+  const dir = mkdtempSync(join(tmpdir(), "exitbot-trailing-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "snapshots.json");
+  const key = Keypair.generate().publicKey;
+  const address = key.toBase58();
+  const sample = (offset: number, shares: string, deposited: number, withdrawn: number, profit: number) => ({
+    positionPubkey: key, poolAddress: key, tokenXSymbol: "X", tokenYSymbol: "Y",
+    bins: [{ id: 0, liquidity: shares }],
+    pnl: { observedAtMs: now + offset, source: "meteora_position_api", depositValueSol: deposited,
+      currentValueSol: deposited - withdrawn + profit, withdrawalValueSol: withdrawn, totalFeeEarnedSol: 0,
+      pnlSol: profit, pnlPercent: profit / deposited * 100 },
+  }) as ActivePosition;
+  const persist = (position: ActivePosition) => saveActivePositionSnapshots([position], file).get(address);
+
+  persist(sample(0, "100", 1, 0, .10));
+  const apiFirst = sample(1000, "100", 2, 0, .09);
+  assert.equal(trailingPeak(apiFirst, persist(apiFirst)), null);
+  const added = sample(2000, "200", 2, 0, .09);
+  const addedSnapshot = persist(added)!;
+  assert.equal(addedSnapshot.peakPnlSol, .10);
+  assert.equal(addedSnapshot.peakPnlPercent, 5);
+  const chainFirst = sample(3000, "150", 2, 0, -.41);
+  assert.equal(trailingPeak(chainFirst, persist(chainFirst)), null);
+  const removed = sample(4000, "150", 2, .5, .09);
+  const removedSnapshot = persist(removed)!;
+  assert.equal(removedSnapshot.peakPnlPercent, 5);
+  assert.equal(removedSnapshot.trailingBasis?.withdrawalSol, .5);
+  assert.ok(removedSnapshot.trailingBasis?.changedAtMs);
+  const restarted = saveActivePositionSnapshots([], file).get(address);
+  assert.deepEqual(trailingPeak(removed, restarted), {
+    pnlSol: .1, pnlPercent: 5, timestamp: new Date(now).toISOString(), currentPercent: 4.5,
+  });
 });
 
 test("execution P/L rejects stale, future, null, and non-finite samples", () => {

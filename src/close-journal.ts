@@ -26,6 +26,9 @@ export interface PendingExit {
   complete?: boolean;
   swapQuote?: string;
   swapFailures?: string[];
+  swapRetryAt?: number;
+  retryAfter?: number;
+  positionClosed?: boolean;
   priorCashflowsSol: number | null;
 }
 

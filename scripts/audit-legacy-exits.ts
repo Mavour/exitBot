@@ -7,7 +7,7 @@ import { Connection, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import type { ParsedTransactionWithMeta } from "@solana/web3.js";
 import { positionRentRefund } from "../src/exit-accounting";
 import { formatUnits, SOL_MINT } from "../src/exit-proceeds";
-import { reconcileSolCashflows } from "./legacy-cashflows";
+import { reconcileSolCashflows } from "../src/sol-cashflows";
 import type { ExitRecord } from "../src/exit-record";
 import { realExits } from "../src/exit-history";
 import { witaDay } from "../src/lp-report";

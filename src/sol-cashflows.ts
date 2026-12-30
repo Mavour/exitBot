@@ -2,8 +2,8 @@ import { LBCLMM_PROGRAM_IDS, MEMO_PROGRAM_ID } from "@meteora-ag/dlmm";
 import { ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { ComputeBudgetProgram, SystemProgram } from "@solana/web3.js";
 import type { ParsedTransactionWithMeta } from "@solana/web3.js";
-import { positionActions, transferAmount } from "../src/exit-accounting";
-import { SOL_MINT } from "../src/exit-proceeds";
+import { positionActions, transferAmount } from "./exit-accounting";
+import { SOL_MINT } from "./exit-proceeds";
 
 type Tx = ParsedTransactionWithMeta;
 const dlmm = LBCLMM_PROGRAM_IDS["mainnet-beta"];

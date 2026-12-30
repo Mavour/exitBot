@@ -52,24 +52,3 @@ export function exitNativeFees(rows: Tx[], position: string, mints: string[], re
   }
   return Number(amount);
 }
-
-// The exact cost path supports a single SOL-only funding transaction. Reopens,
-// pre-close withdrawals and token-funded positions need a separately valued basis.
-export function singleSolFunding(tx: Tx, position: string, wallet: string, mints: string[], reserves: string[], accounts: string[]) {
-  if (tx.meta?.err !== null || tx.transaction.message.accountKeys[0]?.pubkey.toBase58() !== wallet) return null;
-  const idx = tx.transaction.message.accountKeys.findIndex(key => key.pubkey.toBase58() === position);
-  if (idx < 0 || tx.meta.preBalances[idx] !== 0 || tx.meta.postBalances[idx] <= 0) return null;
-  const actions = positionActions(tx, position);
-  if (!actions.some(a => a.name.startsWith("initialize_position") && a.account("owner") === wallet) ||
-      actions.some(a => !a.name.startsWith("initialize_position") && !a.name.startsWith("add_liquidity"))) return null;
-  let sol = 0n;
-  for (const action of actions.filter(a => a.name.startsWith("add_liquidity"))) {
-    if (action.account("sender") !== wallet) return null;
-    for (let i = 0; i < mints.length; i++) {
-      const amount = transferAmount(tx, action.index, accounts[i], reserves[i]);
-      if (amount === null || (mints[i] !== SOL_MINT && amount > 0n)) return null;
-      sol += amount;
-    }
-  }
-  return sol > 0n ? { lamports: Number(sol), networkFee: tx.meta.fee } : null;
-}

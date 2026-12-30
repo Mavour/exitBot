@@ -4,11 +4,12 @@ import {
 
   VersionedTransaction,
 } from "@solana/web3.js";
-import { transactionSignature } from "./close-journal";
+import { signatureState, transactionSignature } from "./close-journal";
 import { formatUnits } from "./exit-proceeds";
 import { CONFIG } from "./config";
 import { log, logError } from "./logger";
 import { withRpcFallback } from "./rpc-manager";
+import { redactSecrets } from "./redact";
 
 type JupiterApi = {
   name: string;
@@ -325,12 +326,14 @@ export async function autoSwapAfterExit(params: {
       await withRpcFallback(conn => conn.sendTransaction(tx, { skipPreflight: false, maxRetries: 2 }));
     }
     const signature = result.txSignature!;
-    const confirmation = await withRpcFallback(conn => conn.confirmTransaction(signature, CONFIG.commitment === "finalized" ? "finalized" : "confirmed"));
-    if (confirmation.value.err !== null) throw new Error("Swap transaction failed on-chain");
+    const status = (await withRpcFallback(conn => conn.getSignatureStatus(signature, { searchTransactionHistory: true }))).value;
+    const state = signatureState(status, 0, 0, CONFIG.commitment === "finalized" ? "finalized" : "confirmed");
+    if (state === "failed") throw new Error("Swap transaction failed on-chain");
+    if (state !== "confirmed") throw new Error("Pending swap confirmation: " + signature);
     result.success = true;
     result.reason = "Swap confirmed";
   } catch (err) {
-    result.reason = err instanceof Error ? err.message : String(err);
+    result.reason = redactSecrets(err instanceof Error ? err.message : String(err));
     logError("Auto-swap incomplete", err);
   }
   return result;

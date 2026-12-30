@@ -10,7 +10,9 @@ import {
 } from "./price-feed";
 import { checkExitConditions, BollingerBand, IndicatorSnapshot } from "./indicators";
 import { accountClosedIn, closeFinality, isPositionClosed, readTransaction, resumeExit, startExit } from "./exit-executor";
-import { pendingExits, updatePending } from "./close-journal";
+import { PendingExit, pendingExits, updatePending } from "./close-journal";
+import { ExitLocks } from "./exit-locks";
+import { redactSecrets } from "./redact";
 import { freshPnl, pnlMaxAgeMs } from "./pnl-freshness";
 import { escapeHtml } from "./telegram-format";
 import { getReposition, repositionPlan, saveReposition } from "./reposition-preview";
@@ -44,6 +46,7 @@ import {
   getManualCloseSnapshots,
   saveActivePositionSnapshots,
   snapshotToManualExitRecord,
+  trailingPeak,
   ManualCloseSnapshot,
 } from "./manual-close-cache";
 
@@ -78,10 +81,12 @@ const wasOOR = new Set<string>();
 const lastIndicatorData = new Map<string, { price: number; rsi: number; bb: BollingerBand }>();
 const positionCreatedAt = new Map<string, number>();
 const positionPnlSeries = new Map<string, { observedAtMs: number; values: number[] }>();
-const positionPeakPnl = new Map<string, { pnlSol: number; pnlPercent: number; timestamp: string }>();
-const lastDepositValueSol = new Map<string, number>();
-const lastWithdrawalValueSol = new Map<string, number>();
 const lastDepositChangeMs = new Map<string, number>();
+const lastCashflows = new Map<string, { deposit: number; withdrawal: number }>();
+const exitLocks = new ExitLocks();
+let snapshots = new Map<string, ManualCloseSnapshot>();
+let receiptJob: Promise<void> | undefined;
+let manualCloseJob: Promise<void> | undefined;
 
 const alertsAt = new Map<string, number>();
 const simulated = new Set<string>();
@@ -90,8 +95,9 @@ const pnlMaxAge = () => pnlMaxAgeMs(CONFIG.pollIntervalMs);
 function alertOnce(key: string, address: string, message: string): void {
   if (Date.now() - (alertsAt.get(key) ?? 0) < 300_000) return;
   alertsAt.set(key, Date.now());
-  log("WARN", message, { positionAddress: address });
-  safeNotify(() => notifyExitFailed({ positionAddress: address, error: message }), key);
+  const safe = redactSecrets(message);
+  log("WARN", safe, { positionAddress: address });
+  safeNotify(() => notifyExitFailed({ positionAddress: address, error: safe }), key);
 }
 
 async function saveManualCloseRecord(snapshot: ManualCloseSnapshot): Promise<void> {
@@ -113,6 +119,7 @@ async function saveManualCloseRecord(snapshot: ManualCloseSnapshot): Promise<voi
       break;
     }
   } catch (err) { logError("Manual close transaction lookup unavailable", err); }
+  if (hasExitRecord(snapshot.positionAddress) || pendingExits().some(e => e.record.positionAddress === snapshot.positionAddress)) return;
   saveExitRecord(record);
 }
 
@@ -128,35 +135,57 @@ async function recordClosedSnapshots(activePositions: ActivePosition[]): Promise
   }
 }
 
-async function processPendingExits(onlyAddress?: string): Promise<Set<string>> {
-  const blocked = new Set<string>();
-  for (const exit of pendingExits()) {
-    const address = exit.record.positionAddress;
-    if (onlyAddress && address !== onlyAddress) continue;
-    blocked.add(address);
-    try {
-      const record = await resumeExit(exit, wallet);
+async function processPendingExit(exit: PendingExit): Promise<void> {
+  const address = exit.record.positionAddress;
+  const tracked = () => getTrackedPositions().find(t => t.position.positionPubkey.toBase58() === address);
+  const markState = (state: PositionState) => {
+    const position = tracked();
+    if (position) position.state = state;
+  };
+  try {
+    const snapshot = snapshots.get(address);
+    if (snapshot) exit.record.pnlEstimate ??= snapshotEstimate(snapshot, exit.record.timestamp);
+    const save = (record: ExitRecord, reconciling: boolean) => {
       if (record.closeAttribution === "BOT_CONFIRMED" && record.closeTimeOnChain) {
         record.solUsdAtClose ??= closeRate(record, solUsdPrices.get()) ?? undefined;
       }
-      const saved = saveExitRecord(record);
+      return saveExitRecord({ ...record, reconciling });
+    };
+    const record = await resumeExit(exit, wallet, record => {
+      markState("EXITED");
+      save(record, true);
+    });
+    markState("EXITED");
+    if (exit.complete) {
+      const saved = save(record, false);
       updatePending(exit, true);
-      const tracked = getTrackedPositions().find(t => t.position.positionPubkey.toBase58() === address);
-      if (tracked) tracked.state = "EXITED";
-      positionPeakPnl.delete(address);
       if (saved && record.swapReason && record.swapSuccess !== true) alertOnce("swap:" + address, address, record.swapReason);
-    } catch (err) {
-      const tracked = getTrackedPositions().find(t => t.position.positionPubkey.toBase58() === address);
-      if (tracked) tracked.state = "EXITING";
-      alertOnce("pending:" + address, address, "Close pending · " + (err instanceof Error ? err.message : err));
     }
+  } catch (err) {
+    markState(exit.positionClosed ? "EXITED" : "EXITING");
+    exit.retryAfter = Math.max(exit.swapRetryAt ?? 0, Date.now() + (exit.positionClosed ? 60_000 : CONFIG.pollIntervalMs));
+    updatePending(exit);
+    alertOnce("pending:" + address, address, "Close pending · " + (err instanceof Error ? err.message : err));
   }
-  return blocked;
+}
+
+function schedulePendingExit(): void {
+  for (const exit of pendingExits()) {
+    if (exit.wallet !== wallet.publicKey.toBase58() || (exit.retryAfter ?? 0) > Date.now()) continue;
+    const job = exitLocks.tryRun(exit.record.positionAddress, exit.wallet, () => processPendingExit(exit));
+    if (job) job.catch(err => logError("Pending exit failed", err));
+    break;
+  }
+}
+
+function scheduleManualCloses(positions: ActivePosition[]): void {
+  manualCloseJob ??= recordClosedSnapshots(positions).catch(err => logError("Manual close scan failed", err))
+    .finally(() => { manualCloseJob = undefined; });
 }
 
 async function deliverReceipts(): Promise<void> {
   if (!CONFIG.telegramBotToken || !/^[1-9]\d*$/.test(CONFIG.telegramChatId)) return;
-  for (const record of realExits(getExitHistory()).filter(r => r.accounting && !r.receiptSent).slice(0, 5)) {
+  for (const record of realExits(getExitHistory()).filter(r => r.accounting && !r.reconciling && !r.receiptSent).slice(0, 5)) {
     try {
       await sendProfitReceipt(record);
       saveExitRecord({ ...record, receiptSent: true });
@@ -195,7 +224,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function updatePeakPnl(position: ActivePosition): void {
+function updatePnlSeries(position: ActivePosition): void {
   if (!position.pnl || !freshPnl(position.pnl, Date.now(), pnlMaxAge())) return;
 
   const key = position.positionPubkey.toBase58();
@@ -203,44 +232,6 @@ function updatePeakPnl(position: ActivePosition): void {
   const series = positionPnlSeries.get(key);
   if (!series || observedAtMs > series.observedAtMs) {
     positionPnlSeries.set(key, { observedAtMs, values: [...(series?.values ?? []).slice(-59), position.pnl.pnlSol] });
-  }
-  const current = positionPeakPnl.get(key);
-  if (!current || position.pnl.pnlPercent > current.pnlPercent) {
-    const peak = {
-      pnlSol: position.pnl.pnlSol,
-      pnlPercent: position.pnl.pnlPercent,
-      timestamp: new Date(position.pnl.observedAtMs!).toISOString(),
-    };
-    positionPeakPnl.set(key, peak);
-    log("INFO", "Position PNL peak updated", {
-      positionAddress: key,
-      peakPnlSol: peak.pnlSol,
-      peakPnlPercent: peak.pnlPercent,
-      peakPnlAt: peak.timestamp,
-    });
-  }
-}
-
-function restorePeakPnlFromSnapshots(): void {
-  for (const snapshot of getManualCloseSnapshots()) {
-    if (
-      !snapshot.depositValueSol ||
-      snapshot.peakPnlSol === undefined ||
-      snapshot.peakPnlPercent === undefined ||
-      !Number.isFinite(snapshot.peakPnlSol) ||
-      !Number.isFinite(snapshot.peakPnlPercent)
-    ) {
-      continue;
-    }
-
-    const current = positionPeakPnl.get(snapshot.positionAddress);
-    if (!current || snapshot.peakPnlPercent > current.pnlPercent) {
-      positionPeakPnl.set(snapshot.positionAddress, {
-        pnlSol: snapshot.peakPnlSol,
-        pnlPercent: snapshot.peakPnlPercent,
-        timestamp: snapshot.peakPnlAt ?? new Date().toISOString(),
-      });
-    }
   }
 }
 
@@ -373,9 +364,8 @@ export async function startMonitor(): Promise<void> {
     markPositionRefresh(false);
     logError("Failed to fetch positions on startup", err);
   }
-  saveActivePositionSnapshots(initialPositions);
-  restorePeakPnlFromSnapshots();
-  await recordClosedSnapshots(initialPositions);
+  snapshots = saveActivePositionSnapshots(initialPositions);
+  scheduleManualCloses(initialPositions);
 
   setTrackedPositions(initialPositions.map((p) => {
     const key = p.positionPubkey.toBase58();
@@ -392,7 +382,7 @@ export async function startMonitor(): Promise<void> {
         ageMs: Date.now() - p.openedAtMs,
       });
     }
-    updatePeakPnl(p);
+    updatePnlSeries(p);
     return { position: p, state: "MONITORING" as PositionState };
   }));
 
@@ -465,8 +455,8 @@ export async function startMonitor(): Promise<void> {
       log("INFO", "Re-fetching position list");
       try {
         const freshPositions = await fetchAllActivePositions(wallet.publicKey);
-        saveActivePositionSnapshots(freshPositions);
-        await recordClosedSnapshots(freshPositions);
+        snapshots = saveActivePositionSnapshots(freshPositions);
+        scheduleManualCloses(freshPositions);
 
         for (const pos of freshPositions) {
           const key = pos.positionPubkey.toBase58();
@@ -487,10 +477,10 @@ export async function startMonitor(): Promise<void> {
                 ? pos.pnl : existing.position.displayPnl ?? existing.position.pnl ?? pos.displayPnl;
               existing.position = pos;
             }
-            updatePeakPnl(pos);
+            updatePnlSeries(pos);
             continue;
           }
-          updatePeakPnl(pos);
+          updatePnlSeries(pos);
           getTrackedPositions().push({
             position: pos,
             state: "MONITORING",
@@ -544,8 +534,7 @@ export async function startMonitor(): Promise<void> {
       }
     }
 
-    const pending = await processPendingExits();
-    await deliverReceipts();
+    const pending = new Set(pendingExits().map(exit => exit.record.positionAddress));
 
     // Process each position
     for (const tracked of getTrackedPositions()) {
@@ -588,13 +577,14 @@ export async function startMonitor(): Promise<void> {
             continue;
           }
 
-          const peakPnl = positionPeakPnl.get(posKey);
+          const cached = snapshots.get(posKey);
+          const peakPnl = trailingPeak(pos, cached);
           const trailingArmed =
-            peakPnl !== undefined &&
+            peakPnl !== null &&
             peakPnl.pnlPercent >= CONFIG.trailingArmPercent;
           const trailingDropPercent =
             trailingArmed && pos.pnl
-              ? peakPnl.pnlPercent - pos.pnl.pnlPercent
+              ? peakPnl.pnlPercent - peakPnl.currentPercent
               : 0;
           const shouldTrailingExit =
             trailingArmed &&
@@ -605,33 +595,18 @@ export async function startMonitor(): Promise<void> {
           const cooldownPassed = positionAgeMs >= CONFIG.exitCooldownMs;
           const ageSource = pos.openedAtMs ? "meteora_created_at" : "agent_first_seen";
 
-          const prevDepositValueSol = lastDepositValueSol.get(posKey);
-          if (pos.pnl?.depositValueSol && prevDepositValueSol && pos.pnl.depositValueSol > prevDepositValueSol * 1.05) {
-            lastDepositChangeMs.set(posKey, Date.now());
-            log("INFO", "Deposit increased (add liq); HSL grace period started", {
-              positionAddress: posKey.slice(0, 8),
-              previousDeposit: prevDepositValueSol,
-              currentDeposit: pos.pnl.depositValueSol,
-            });
+          const previousCashflows = lastCashflows.get(posKey);
+          if (pos.pnl) {
+            const cashflows = { deposit: pos.pnl.depositValueSol, withdrawal: pos.pnl.withdrawalValueSol };
+            if (previousCashflows && (cashflows.deposit > previousCashflows.deposit * 1.05 ||
+                cashflows.withdrawal > previousCashflows.withdrawal)) {
+              lastDepositChangeMs.set(posKey, Date.now());
+              log("INFO", "Liquidity changed; HSL grace period started", { positionAddress: posKey });
+            }
+            lastCashflows.set(posKey, cashflows);
           }
-          if (pos.pnl?.depositValueSol) lastDepositValueSol.set(posKey, pos.pnl.depositValueSol);
-
-          const prevWithdrawalValueSol = lastWithdrawalValueSol.get(posKey);
-          if (
-            pos.pnl?.withdrawalValueSol !== undefined &&
-            prevWithdrawalValueSol !== undefined &&
-            pos.pnl.withdrawalValueSol > prevWithdrawalValueSol
-          ) {
-            lastDepositChangeMs.set(posKey, Date.now());
-            log("INFO", "Withdrawal detected; HSL grace period started", {
-              positionAddress: posKey,
-              previousWithdrawal: prevWithdrawalValueSol,
-              currentWithdrawal: pos.pnl.withdrawalValueSol,
-            });
-          }
-          lastWithdrawalValueSol.set(posKey, pos.pnl?.withdrawalValueSol ?? prevWithdrawalValueSol ?? 0);
-
-          const inDepositGrace = lastDepositChangeMs.has(posKey) && (Date.now() - lastDepositChangeMs.get(posKey)!) < 60_000;
+          const lastChange = Math.max(lastDepositChangeMs.get(posKey) ?? 0, cached?.trailingBasis?.graceAtMs ?? 0);
+          const inDepositGrace = Date.now() - lastChange < 60_000;
 
           const shouldHardStopLossExit =
             CONFIG.hardStopLossEnabled &&
@@ -845,78 +820,81 @@ export async function startMonitor(): Promise<void> {
           if (!freshPnl(pos.pnl, Date.now(), pnlMaxAge())) alertOnce("stale:" + posKey, posKey, "P/L expired before exit.");
           continue;
         }
-        if (inFlightSet.has(posKey)) continue;
-        inFlightSet.add(posKey);
-
-        tracked.state = "EXITING";
-        const peakPnl = positionPeakPnl.get(posKey);
+        const peakPnl = trailingPeak(pos, snapshots.get(posKey));
         const exitTriggerType = tracked.exitTriggerType ?? "RSI_BB";
         const exitSignal = tracked.exitSignal;
-        log("EXIT", "Executing exit", {
-          positionAddress: posKey,
-          triggerType: exitTriggerType,
-          currentPnlSol: pos.pnl?.pnlSol ?? null,
-          currentPnlPercent: pos.pnl?.pnlPercent ?? null,
-          peakPnlSol: peakPnl?.pnlSol ?? null,
-          peakPnlPercent: peakPnl?.pnlPercent ?? null,
-          peakPnlAt: peakPnl?.timestamp ?? null,
-        });
-        safeNotify(
-          () =>
-            notifyExitStarted({
-              positionAddress: posKey,
-              tokenXSymbol: pos.tokenXSymbol,
-              tokenYSymbol: pos.tokenYSymbol,
-              trigger: exitTriggerType,
-              pnl: pos.pnl,
-              peakPnlSol: peakPnl?.pnlSol,
-              peakPnlPercent: peakPnl?.pnlPercent,
-              trailingDropPercent: exitSignal?.trailingDropPercent,
-              candleDataSource: exitSignal?.candleDataSource,
-              dryRun: CONFIG.dryRun,
-            }),
-          "exit started"
-        );
+        const job = exitLocks.tryRun(posKey, wallet.publicKey.toBase58(), async () => {
+          log("EXIT", "Executing exit", {
+            positionAddress: posKey,
+            triggerType: exitTriggerType,
+            currentPnlSol: pos.pnl?.pnlSol ?? null,
+            currentPnlPercent: pos.pnl?.pnlPercent ?? null,
+            peakPnlSol: peakPnl?.pnlSol ?? null,
+            peakPnlPercent: peakPnl?.pnlPercent ?? null,
+            peakPnlAt: peakPnl?.timestamp ?? null,
+          });
+          safeNotify(
+            () =>
+              notifyExitStarted({
+                positionAddress: posKey,
+                tokenXSymbol: pos.tokenXSymbol,
+                tokenYSymbol: pos.tokenYSymbol,
+                trigger: exitTriggerType,
+                pnl: pos.pnl,
+                peakPnlSol: peakPnl?.pnlSol,
+                peakPnlPercent: peakPnl?.pnlPercent,
+                trailingDropPercent: exitSignal?.trailingDropPercent,
+                candleDataSource: exitSignal?.candleDataSource,
+                dryRun: CONFIG.dryRun,
+              }),
+            "exit started"
+          );
 
-        try {
-          const record: ExitRecord = {
-            closeId: posKey, timestamp: new Date().toISOString(), exitSource: "BOT",
-            triggerType: exitTriggerType, positionAddress: posKey, poolAddress: pos.poolAddress.toBase58(),
-            tokenXSymbol: pos.tokenXSymbol, tokenYSymbol: pos.tokenYSymbol,
-            receivedX: "N/A", receivedY: "N/A", pnlPercent: null, pnlSol: null,
-            peakPnlSol: peakPnl?.pnlSol, peakPnlPercent: peakPnl?.pnlPercent, peakPnlAt: peakPnl?.timestamp,
-            totalFeeEarnedSol: null, estimatedFeeSol: pos.pnl?.totalFeeEarnedSol,
-            depositValueSol: pos.pnl?.depositValueSol ?? null, dryRun: CONFIG.dryRun,
-            swapSuccess: null, swapReason: null, accounting: "unknown",
-            candleDataSource: exitSignal?.candleDataSource,
-            chart: pos.bins?.map(bin => Number(bin.liquidity)),
-            pnlSeries: positionPnlSeries.get(posKey)?.values,
-            openedAtMs: pos.openedAtMs,
-          };
-          if (CONFIG.dryRun) {
-            saveExitRecord(record);
-            simulated.add(posKey);
-            await notifyExitSuccess({
-              positionAddress: posKey, tokenXSymbol: pos.tokenXSymbol, tokenYSymbol: pos.tokenYSymbol,
-              receivedX: "N/A", receivedY: "N/A", txSignatures: [], dryRun: true, pnl: pos.pnl,
-              swapResult: null, trigger: exitTriggerType,
-            });
+          try {
+            const record: ExitRecord = {
+              closeId: posKey, timestamp: new Date().toISOString(), exitSource: "BOT",
+              triggerType: exitTriggerType, positionAddress: posKey, poolAddress: pos.poolAddress.toBase58(),
+              tokenXSymbol: pos.tokenXSymbol, tokenYSymbol: pos.tokenYSymbol,
+              receivedX: "N/A", receivedY: "N/A", pnlPercent: null, pnlSol: null,
+              peakPnlSol: peakPnl?.pnlSol, peakPnlPercent: peakPnl?.pnlPercent, peakPnlAt: peakPnl?.timestamp,
+              totalFeeEarnedSol: null, estimatedFeeSol: pos.pnl?.totalFeeEarnedSol,
+              depositValueSol: pos.pnl?.depositValueSol ?? null, dryRun: CONFIG.dryRun,
+              swapSuccess: null, swapReason: null, accounting: "unknown",
+              candleDataSource: exitSignal?.candleDataSource,
+              chart: pos.bins?.map(bin => Number(bin.liquidity)),
+              pnlSeries: positionPnlSeries.get(posKey)?.values,
+              openedAtMs: pos.openedAtMs,
+            };
+            if (CONFIG.dryRun) {
+              saveExitRecord(record);
+              simulated.add(posKey);
+              await notifyExitSuccess({
+                positionAddress: posKey, tokenXSymbol: pos.tokenXSymbol, tokenYSymbol: pos.tokenYSymbol,
+                receivedX: "N/A", receivedY: "N/A", txSignatures: [], dryRun: true, pnl: pos.pnl,
+                swapResult: null, trigger: exitTriggerType,
+              });
+              tracked.state = "MONITORING";
+            } else {
+              const exit = await startExit(pos, wallet, record);
+              if (exit) await processPendingExit(exit);
+              else {
+                await saveManualCloseRecord(snapshots.get(posKey) ?? createManualCloseSnapshot(pos));
+                tracked.state = "EXITED";
+              }
+            }
+          } catch (err) {
             tracked.state = "MONITORING";
-          } else if (await startExit(pos, wallet, record)) {
-            await processPendingExits(posKey);
-            await deliverReceipts();
-          } else {
-            await saveManualCloseRecord(createManualCloseSnapshot(pos));
-            tracked.state = "EXITED";
+            alertOnce("exit:" + posKey, posKey, err instanceof Error ? err.message : String(err));
           }
-        } catch (err) {
-          tracked.state = "MONITORING";
-          alertOnce("exit:" + posKey, posKey, err instanceof Error ? err.message : String(err));
-        } finally {
-          inFlightSet.delete(posKey);
-        }
+        });
+        tracked.state = job ? "EXITING" : "MONITORING";
+        if (job) job.catch(err => logError("Exit worker failed", err));
       }
     }
+
+    if (!isShuttingDown) schedulePendingExit();
+    receiptJob ??= deliverReceipts().catch(err => logError("Profit receipt worker failed", err))
+      .finally(() => { receiptJob = undefined; });
 
     const remaining = getTrackedPositions().filter(
       (t) => t.state !== "EXITED"

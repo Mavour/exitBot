@@ -29,6 +29,7 @@ export interface ExitRecord {
   estimatedFeeSol?: number | null;
   accounting?: "reconciled" | "estimate" | "unknown";
   receiptSent?: boolean;
+  reconciling?: boolean;
   chart?: number[];
   pnlSeries?: number[];
   openedAtMs?: number;

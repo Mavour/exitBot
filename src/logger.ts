@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { redactSecrets } from "./redact";
 
 export type LogLevel = "INFO" | "WARN" | "ERROR" | "EXIT";
 
@@ -164,7 +165,7 @@ function formatConsoleMessage(message: string, meta?: Record<string, unknown>): 
 
 export function log(level: LogLevel, message: string, meta?: Record<string, unknown>): void {
   const timestamp = formatTimestamp();
-  const line = `[${timestamp}] [${level}] ${formatConsoleMessage(message, meta)}`;
+  const line = redactSecrets(`[${timestamp}] [${level}] ${formatConsoleMessage(message, meta)}`);
 
   const color = COLORS[level];
   console.log(`${color}${line}${RESET}`);
@@ -174,7 +175,8 @@ export function log(level: LogLevel, message: string, meta?: Record<string, unkn
     level,
     message,
     ...(meta || {}),
-  });
+  }, (key, value) => /api[-_ ]?key|bot[-_ ]?token/i.test(key) ? "[redacted]" :
+    typeof value === "string" ? redactSecrets(value) : value);
   writeToFile(jsonLine);
 }
 

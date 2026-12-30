@@ -6,56 +6,40 @@ const RPC_TIMEOUT_MS = 10_000;
 const connectionConfig: ConnectionConfig = {
   commitment: CONFIG.commitment,
   confirmTransactionInitialTimeout: 60_000,
+  disableRetryOnRateLimit: true,
 };
 
-const connections: { url: string; conn: Connection; failCount: number }[] = [
-  { url: CONFIG.rpcUrl,           conn: new Connection(CONFIG.rpcUrl, connectionConfig),           failCount: 0 },
-  { url: CONFIG.rpcUrlFallback1,  conn: new Connection(CONFIG.rpcUrlFallback1, connectionConfig),  failCount: 0 },
-  { url: CONFIG.rpcUrlFallback2,  conn: new Connection(CONFIG.rpcUrlFallback2, connectionConfig),  failCount: 0 },
-];
+const connections = [...new Set([CONFIG.rpcUrl, CONFIG.rpcUrlFallback1, CONFIG.rpcUrlFallback2]
+  .map(url => new URL(url).href))].map(url => new Connection(url, connectionConfig));
 
 let activeIndex = 0;
 
 export function getConnection(): Connection {
-  return connections[activeIndex].conn;
-}
-
-export function reportRpcFailure(error: Error): void {
-  const isRateLimit = error.message.includes('429') || error.message.includes('rate limit');
-  const isTimeout   = error.message.includes('timeout') || error.message.includes('ETIMEDOUT');
-
-  if (isRateLimit || isTimeout) {
-    connections[activeIndex].failCount++;
-    const next = (activeIndex + 1) % connections.length;
-    if (next !== activeIndex) {
-      console.warn(`[RPC] Rotating from ${connections[activeIndex].url} to ${connections[next].url}`);
-      activeIndex = next;
-    }
-  }
+  return connections[activeIndex];
 }
 
 setInterval(() => {
   if (activeIndex !== 0) {
     console.info('[RPC] Attempting to restore primary RPC connection');
     activeIndex = 0;
-    connections.forEach(c => c.failCount = 0);
   }
 }, 10 * 60 * 1000).unref();
 
 export async function withRpcFallback<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
+  const start = activeIndex;
   for (let attempt = 0; attempt < connections.length; attempt++) {
-    const idx = (activeIndex + attempt) % connections.length;
+    const idx = (start + attempt) % connections.length;
     try {
       const result = await withTimeout(
-        fn(connections[idx].conn),
+        fn(connections[idx]),
         RPC_TIMEOUT_MS,
         `RPC timeout after ${RPC_TIMEOUT_MS}ms`
       );
       if (attempt > 0) activeIndex = idx;
       return result;
     } catch (err) {
-      reportRpcFailure(err as Error);
       if (attempt === connections.length - 1) throw err;
+      console.warn(`[RPC] Endpoint ${idx + 1} failed, trying endpoint ${(idx + 1) % connections.length + 1}`);
       await new Promise(r => setTimeout(r, 500));
     }
   }
